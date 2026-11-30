@@ -447,8 +447,17 @@ pub fn update(locs: FileLocations) -> Result<(), String> {
 /// Creates parent directories with mode 0700 as needed. On non-Unix
 /// platforms mode is ignored (WolfStack is Linux-only in practice
 /// but the code stays portable).
+///
+/// The write is ATOMIC: the bytes go to a temp file in the same directory,
+/// are fsynced, and only then renamed over `path`. A reader therefore sees
+/// either the old file or the new one, never a truncated one. The previous
+/// truncate-then-write left a zero-length or half-written file whenever the
+/// disk filled mid-write (or the process died), and every config loader here
+/// reads a file that won't parse as "no config" — so one full disk could
+/// silently wipe backup schedules' mount exclusions, or empty the
+/// cert-replication list, whose empty value then told every peer to delete
+/// its replicated certificates (klas 2026-11-30 reported both on one day).
 pub fn write_secure(path: &str, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::io::Write;
     // Ensure parent exists. We don't chmod the parent here — that's
     // harden_existing()'s job, done once at startup, so we don't race
     // with other writers mid-operation.
@@ -458,23 +467,107 @@ pub fn write_secure(path: &str, contents: impl AsRef<[u8]>) -> std::io::Result<(
         }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(contents.as_ref())?;
-        // If the file existed before with looser perms, the mode
-        // argument above is ignored — explicitly enforce 0600 now.
-        let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        Ok(())
+        write_secure_atomic_unix(path, contents.as_ref())
     }
     #[cfg(not(unix))]
     {
+        use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .write(true).create(true).truncate(true)
             .open(path)?;
         f.write_all(contents.as_ref())
+    }
+}
+
+/// Temp-file + fsync + rename, mode 0600, for `write_secure`.
+///
+/// * A `path` that is itself a symlink is resolved first and the TARGET is
+///   replaced, so the link survives (renaming over the link would swap it
+///   for a regular file and silently detach whatever it pointed at).
+/// * The temp file lives in the target's own directory: rename is only
+///   atomic within one filesystem.
+/// * A rename the filesystem refuses — EBUSY for a single file bind-mounted
+///   into a container, EXDEV/EPERM on odd FUSE mounts — falls back to the
+///   old in-place write so those setups keep working exactly as before.
+///   The new bytes are already safely on disk in the temp file at that
+///   point, so the fallback only runs once the content is known to fit.
+#[cfg(unix)]
+fn write_secure_atomic_unix(path: &str, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let requested = std::path::Path::new(path);
+    let target: std::path::PathBuf = match std::fs::symlink_metadata(requested) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(requested)
+            .unwrap_or_else(|_| requested.to_path_buf()),
+        _ => requested.to_path_buf(),
+    };
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wolfstack".into());
+    // pid + nanos: two threads writing the same file never share a temp.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{}.tmp-{}-{}", file_name, std::process::id(), nanos));
+    // The replaced file keeps its owner: a truncate-in-place always did, and
+    // a config chowned to a service user must not become root-only 0600.
+    let prior_owner = std::fs::metadata(&target).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        (m.uid(), m.gid())
+    });
+
+    let write_tmp = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(contents)?;
+        if let Some((uid, gid)) = prior_owner {
+            // Only root can give a file away; as anyone else the file is
+            // already ours, so a refusal here changes nothing.
+            let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));
+        }
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp() {
+        // ENOSPC lands here — and the real file is untouched.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    match std::fs::rename(&tmp, &target) {
+        Ok(()) => {
+            // Persist the rename itself (the directory entry).
+            if let Ok(d) = std::fs::File::open(&dir) {
+                let _ = d.sync_all();
+            }
+            Ok(())
+        }
+        Err(rename_err) => {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::debug!(
+                "write_secure: rename onto {} refused ({}), writing in place",
+                target.display(), rename_err
+            );
+            let mut f = std::fs::OpenOptions::new()
+                .write(true).create(true).truncate(true)
+                .mode(0o600)
+                .open(&target)?;
+            f.write_all(contents)?;
+            f.sync_all()?;
+            // If the file existed before with looser perms, the mode
+            // argument above is ignored — explicitly enforce 0600 now.
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+            Ok(())
+        }
     }
 }
 
@@ -657,5 +750,81 @@ tmpfs /var/lib/wolfstack/backup-staging tmpfs rw 0 0
     fn dev_shm_is_memory_backed_on_this_host() {
         // Sanity-check the real /proc/mounts path: /dev/shm is tmpfs on Linux.
         assert!(dir_is_memory_backed("/dev/shm"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod write_secure_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ws-write-secure-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect()
+    }
+
+    #[test]
+    fn replaces_content_with_mode_0600_and_no_temp_left() {
+        let d = scratch("replace");
+        let p = d.join("backups.json");
+        std::fs::write(&p, b"old old old old old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secure(p.to_str().unwrap(), b"{\"new\":1}").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"new\":1}");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(leftovers(&d).is_empty(), "temp files left: {:?}", leftovers(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn creates_missing_file_and_parents() {
+        let d = scratch("create");
+        let p = d.join("a/b/cert-replication.json");
+        write_secure(p.to_str().unwrap(), b"{}").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_symlinked_file_keeps_its_link_and_updates_the_target() {
+        // Unraid-style layout: the config path is a link into appdata.
+        let d = scratch("symlink");
+        let real = d.join("real.json");
+        let link = d.join("link.json");
+        std::fs::write(&real, b"before").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_secure(link.to_str().unwrap(), b"after").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "link was replaced by a file");
+        assert_eq!(std::fs::read(&real).unwrap(), b"after");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_existing_file_intact() {
+        // Root ignores directory permissions, so this can only be exercised
+        // as an ordinary user — which is how `cargo test` runs here.
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let d = scratch("fail");
+        let p = d.join("backups.json");
+        std::fs::write(&p, b"{\"schedules\":[1]}").unwrap();
+        // No new entries can be created in the directory: the temp file
+        // cannot be made, exactly as with ENOSPC.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = write_secure(p.to_str().unwrap(), b"{\"schedules\":[1,2]}");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"schedules\":[1]}", "original must survive a failed write");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1983,9 +1983,59 @@ pub struct BackupConfig {
 
 pub fn load_config() -> BackupConfig {
     match fs::read_to_string(backup_config_path()) {
-        Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
+        Ok(data) => serde_json::from_str(&data).unwrap_or_else(|e| {
+            warn!("backup: {} does not parse ({}) — treating as empty for display; it will NOT be overwritten", backup_config_path(), e);
+            BackupConfig::default()
+        }),
         Err(_) => BackupConfig::default(),
     }
+}
+
+/// Serialises every load → modify → save of backups.json in this process.
+///
+/// Without it two writers interleave — a nightly schedule recording its
+/// entries while the operator saves a schedule edit — and whichever saves
+/// second writes back the copy it loaded before the other's change,
+/// silently undoing it (an edited schedule's mount exclusions included).
+/// Hold it only around the load/modify/save itself, never across a backup.
+static CONFIG_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn config_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A panic while holding the lock leaves nothing half-written (the
+    // write is atomic), so a poisoned lock is safe to keep using.
+    CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Load backups.json for a change that will be SAVED back.
+///
+/// `load_config` maps an unparseable file to an empty config, which is
+/// fine for showing a list but fatal for a writer: the writer would add its
+/// one change to that empty config and save it over every schedule, mount
+/// exclusion and history entry on the node. So a file that exists but
+/// doesn't parse is an error here, and the caller's change is refused
+/// rather than destroying what is on disk. A missing file is a fresh node.
+fn load_config_for_update() -> Result<BackupConfig, String> {
+    let path = backup_config_path();
+    parse_config_for_update(&path, fs::read_to_string(&path))
+}
+
+fn parse_config_for_update(path: &str, read: std::io::Result<String>) -> Result<BackupConfig, String> {
+    match read {
+        Ok(data) => serde_json::from_str(&data).map_err(|e| format!(
+            "{} is damaged and does not parse ({}). Nothing was changed, so it is not overwritten — restore it from a config backup or fix it by hand.",
+            path, e
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BackupConfig::default()),
+        Err(e) => Err(format!("cannot read {}: {}", path, e)),
+    }
+}
+
+/// Append finished backup entries to the history under the config lock.
+fn record_entries(new_entries: &[BackupEntry]) -> Result<(), String> {
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
+    config.entries.extend(new_entries.iter().cloned());
+    save_config(&config)
 }
 
 pub fn save_config(config: &BackupConfig) -> Result<(), String> {
@@ -4441,6 +4491,28 @@ fn override_for<'a>(overrides: &'a [BackupTarget], kind: &BackupTargetType, name
     overrides.iter().find(|t| &t.target_type == kind && t.name == name)
 }
 
+/// Overrides that exclude mounts but match no container this run saw.
+///
+/// The match is exact on type + name, so a container that was recreated
+/// under another name, or moved off the node, loses its exclusions without
+/// a word — and the run archives the mounts the operator excluded, which
+/// for a media or array bind means hundreds of GB in a nightly backup. So
+/// it is logged by name on every run.
+fn unmatched_exclusions(
+    overrides: &[BackupTarget],
+    live: &[(BackupTargetType, String)],
+    enumerated: &[BackupTargetType],
+) -> Vec<(BackupTargetType, String)> {
+    overrides
+        .iter()
+        .filter(|t| matches!(t.target_type, BackupTargetType::Docker | BackupTargetType::Lxc))
+        .filter(|t| enumerated.contains(&t.target_type))
+        .filter(|t| t.exclude_mounts.iter().any(|m| !m.trim().is_empty()))
+        .filter(|t| !live.iter().any(|(k, n)| k == &t.target_type && n == &t.name))
+        .map(|t| (t.target_type.clone(), t.name.clone()))
+        .collect()
+}
+
 /// Backup everything on the server.
 ///
 /// `stop_containers` makes every Docker/LXC container a COLD backup — stopped
@@ -4464,18 +4536,26 @@ pub fn backup_all(
     overrides: &[BackupTarget],
 ) -> Vec<BackupEntry> {
     let mut entries = Vec::new();
+    // Every container this run enumerated, to spot exclusions that matched
+    // nothing (see `unmatched_exclusions`).
+    let mut live: Vec<(BackupTargetType, String)> = Vec::new();
+    // Types whose listing actually ran: when `docker ps` can't run, nothing
+    // Docker was archived at all, and "exclusions not applied" would mislead.
+    let mut enumerated: Vec<BackupTargetType> = vec![BackupTargetType::Lxc];
 
     // Backup all Docker containers
     if let Ok(output) = Command::new("docker")
         .args(["ps", "-a", "--format", "{{.Names}}"])
         .output()
     {
+        if output.status.success() { enumerated.push(BackupTargetType::Docker); }
         let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|l| !l.is_empty())
             .map(|l| l.to_string())
             .collect();
         for name in names {
+            live.push((BackupTargetType::Docker, name.clone()));
             let exclude_mounts = mount_overrides_for(overrides, &BackupTargetType::Docker, &name);
             let mounts_only = docker_mounts_only_for(overrides, &name, docker_mounts_only);
             entries.push(create_backup_entry(
@@ -4517,6 +4597,7 @@ pub fn backup_all(
     // container name natively.
     for container in crate::containers::lxc_list_all() {
         if container.name.is_empty() { continue; }
+        live.push((BackupTargetType::Lxc, container.name.clone()));
         let exclude_mounts = mount_overrides_for(overrides, &BackupTargetType::Lxc, &container.name);
         entries.push(create_backup_entry(
             BackupTarget {
@@ -4529,6 +4610,12 @@ pub fn backup_all(
             },
             storage,
         ));
+    }
+    for (kind, name) in unmatched_exclusions(overrides, &live, &enumerated) {
+        warn!(
+            "backup: mount exclusions saved for {} '{}' were NOT applied — no container of that type and name exists on this node now (renamed, recreated or moved?). Re-open the schedule and choose its mounts again.",
+            kind, name
+        );
     }
 
     // Backup all VMs — native WolfStack VMs only at this stage.
@@ -8156,8 +8243,6 @@ pub fn list_backups() -> Vec<BackupEntry> {
 
 /// Create a backup (single target or all)
 pub fn create_backup(target: Option<BackupTarget>, storage: BackupStorage) -> Vec<BackupEntry> {
-    let mut config = load_config();
-
     let new_entries = match target {
         Some(t) => vec![create_backup_entry(t, &storage)],
         // On-demand "everything" from the UI: live (crash-consistent) container
@@ -8166,8 +8251,11 @@ pub fn create_backup(target: Option<BackupTarget>, storage: BackupStorage) -> Ve
         None => backup_all(&storage, false, false, false, &[]),
     };
 
-    config.entries.extend(new_entries.clone());
-    let _ = save_config(&config);
+    // Loaded AFTER the backup, not before it: a copy loaded before a long
+    // backup and saved after it reverted every schedule edit made meanwhile.
+    if let Err(e) = record_entries(&new_entries) {
+        error!("backup: could not record {} finished backup(s): {}", new_entries.len(), e);
+    }
 
     new_entries
 }
@@ -8444,9 +8532,10 @@ pub fn create_backup_with_log(
             crate::wolffunctions::TriggerEvent::BackupCompleted, backup_event, true);
     }
 
-    let mut config = load_config();
-    config.entries.extend(entries.clone());
-    let _ = save_config(&config);
+    if let Err(e) = record_entries(&entries) {
+        error!("backup: could not record {} finished backup(s): {}", entries.len(), e);
+        let _ = log.send(format!("WARNING: the backups finished but could not be recorded: {}", e));
+    }
 
     entries
 }
@@ -8701,14 +8790,18 @@ fn delete_backup_file(entry: &BackupEntry) {
 }
 
 pub fn delete_backup(id: &str) -> Result<String, String> {
-    let mut config = load_config();
-    let idx = config.entries.iter().position(|e| e.id == id)
-        .ok_or_else(|| format!("Backup not found: {}", id))?;
-
-    let entry = config.entries.remove(idx);
+    // The index is updated under the lock; the (possibly remote, slow) file
+    // removal runs after it is released.
+    let entry = {
+        let _guard = config_lock();
+        let mut config = load_config_for_update()?;
+        let idx = config.entries.iter().position(|e| e.id == id)
+            .ok_or_else(|| format!("Backup not found: {}", id))?;
+        let entry = config.entries.remove(idx);
+        save_config(&config)?;
+        entry
+    };
     delete_backup_file(&entry);
-
-    save_config(&config)?;
     Ok(format!("Backup {} deleted", id))
 }
 
@@ -8719,22 +8812,22 @@ pub fn delete_backup(id: &str) -> Result<String, String> {
 /// best-effort and the index is rewritten ONCE (not once per entry). Returns
 /// the number removed.
 pub fn delete_failed_backups() -> Result<usize, String> {
-    let mut config = load_config();
-    let mut removed = 0usize;
-    let mut kept = Vec::with_capacity(config.entries.len());
-    for entry in std::mem::take(&mut config.entries) {
-        if entry.status == BackupStatus::Failed {
-            delete_backup_file(&entry);
-            removed += 1;
-        } else {
-            kept.push(entry);
+    let failed = {
+        let _guard = config_lock();
+        let mut config = load_config_for_update()?;
+        let (failed, kept): (Vec<BackupEntry>, Vec<BackupEntry>) = std::mem::take(&mut config.entries)
+            .into_iter()
+            .partition(|e| e.status == BackupStatus::Failed);
+        config.entries = kept;
+        if !failed.is_empty() {
+            save_config(&config)?;
         }
+        failed
+    };
+    for entry in &failed {
+        delete_backup_file(entry);
     }
-    config.entries = kept;
-    if removed > 0 {
-        save_config(&config)?;
-    }
-    Ok(removed)
+    Ok(failed.len())
 }
 
 /// Restore from a backup by ID
@@ -8981,9 +9074,25 @@ pub fn list_schedules() -> Vec<BackupSchedule> {
     load_config().schedules
 }
 
+/// Settings import: add every schedule whose id this node doesn't already
+/// have, keeping existing schedules and history untouched. Returns how many
+/// were added.
+pub fn add_missing_schedules(imported: Vec<BackupSchedule>) -> Result<usize, String> {
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
+    let existing_ids: std::collections::HashSet<String> =
+        config.schedules.iter().map(|s| s.id.clone()).collect();
+    let before = config.schedules.len();
+    config.schedules.extend(imported.into_iter().filter(|s| !existing_ids.contains(&s.id)));
+    let added = config.schedules.len() - before;
+    save_config(&config)?;
+    Ok(added)
+}
+
 /// Create or update a schedule
 pub fn save_schedule(schedule: BackupSchedule) -> Result<BackupSchedule, String> {
-    let mut config = load_config();
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
 
     // Update existing or insert new
     if let Some(existing) = config.schedules.iter_mut().find(|s| s.id == schedule.id) {
@@ -8998,7 +9107,8 @@ pub fn save_schedule(schedule: BackupSchedule) -> Result<BackupSchedule, String>
 
 /// Delete a schedule
 pub fn delete_schedule(id: &str) -> Result<String, String> {
-    let mut config = load_config();
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
     let len_before = config.schedules.len();
     config.schedules.retain(|s| s.id != id);
 
@@ -9012,7 +9122,8 @@ pub fn delete_schedule(id: &str) -> Result<String, String> {
 
 /// Enable or disable a schedule without rewriting the whole thing (Gary 2026-06-25).
 pub fn set_schedule_enabled(id: &str, enabled: bool) -> Result<String, String> {
-    let mut config = load_config();
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
     let s = config.schedules.iter_mut().find(|s| s.id == id)
         .ok_or_else(|| format!("Schedule not found: {}", id))?;
     s.enabled = enabled;
@@ -9565,7 +9676,11 @@ fn run_schedule_and_record(
 ) -> Result<ScheduleRunSummary, String> {
     let (new_entries, summary) = execute_schedule_run(schedule);
     let any_ok = new_entries.iter().any(|e| e.status == BackupStatus::Completed);
-    let mut config = load_config();
+    // Retention deletes old archives while the lock is held; that is bounded
+    // by `retention` overflow for one schedule and keeps the entry list and
+    // the files it describes changing together.
+    let _guard = config_lock();
+    let mut config = load_config_for_update()?;
     config.entries.extend(new_entries);
     if (any_ok || !require_success)
         && let Some(s) = config.schedules.iter_mut().find(|s| s.id == schedule.id) {
@@ -9974,8 +10089,7 @@ pub fn import_backup(data: &[u8], filename: &str) -> Result<String, String> {
 
 
     // Add to config as an entry
-    let mut config = load_config();
-    config.entries.push(BackupEntry {
+    let entry = BackupEntry {
         id: Uuid::new_v4().to_string(),
         target: BackupTarget {
             target_type: guess_target_type(filename),
@@ -9993,8 +10107,8 @@ pub fn import_backup(data: &[u8], filename: &str) -> Result<String, String> {
         node_hostname: local_hostname(),
         docker_config: String::new(),
         mounts: Vec::new(),
-    });
-    let _ = save_config(&config);
+    };
+    record_entries(std::slice::from_ref(&entry))?;
 
     Ok(format!("Backup imported: {}", filename))
 }
@@ -10016,15 +10130,18 @@ pub fn delete_imported_backup(filename: &str) -> Result<String, String> {
     // save_config failure can't leave a ghost entry pointing at an already-
     // deleted file. Match on the received dir + filename + Local type so we
     // never remove an unrelated local backup that happens to share a name.
-    let mut config = load_config();
-    let before = config.entries.len();
-    config.entries.retain(|e| !(
-        e.filename == base
-        && e.storage.storage_type == StorageType::Local
-        && e.storage.resolved_local_path() == dir
-    ));
-    if config.entries.len() != before {
-        save_config(&config)?;
+    {
+        let _guard = config_lock();
+        let mut config = load_config_for_update()?;
+        let before = config.entries.len();
+        config.entries.retain(|e| !(
+            e.filename == base
+            && e.storage.storage_type == StorageType::Local
+            && e.storage.resolved_local_path() == dir
+        ));
+        if config.entries.len() != before {
+            save_config(&config)?;
+        }
     }
 
     if path.exists() {
@@ -10998,7 +11115,10 @@ pub fn remove_backup_server(target: &BackupServerRef, force: bool) -> Result<Ser
     }
     let mut report = ServerRemovalReport::default();
 
-    let mut config = load_config();
+    // Held until backups.json is saved below, then released explicitly — the
+    // PBS / server-list steps after it don't touch backups.json.
+    let config_guard = config_lock();
+    let mut config = load_config_for_update()?;
 
     // (d) Refuse while schedules still point at it.
     let blocking: Vec<String> = config.schedules.iter()
@@ -11050,6 +11170,7 @@ pub fn remove_backup_server(target: &BackupServerRef, force: bool) -> Result<Ser
     if config_dirty {
         save_config(&config)?;
     }
+    drop(config_guard);
 
     // (a) The primary PBS connection.
     let primary = load_pbs_config();
@@ -12623,6 +12744,42 @@ mod docker_mounts_only_tests {
         assert!(!docker_mounts_only_for(&ov, "other", false));
         assert!(docker_mounts_only_for(&ov, "other", true));
         assert!(!docker_mounts_only_for(&[], "x", false));
+    }
+
+    #[test]
+    fn exclusions_for_a_container_that_is_gone_are_reported() {
+        let ov = vec![
+            BackupTarget { target_type: BackupTargetType::Docker, name: "plex".into(), exclude_mounts: vec!["/mnt/media".into()], ..Default::default() },
+            BackupTarget { target_type: BackupTargetType::Lxc, name: "105".into(), exclude_mounts: vec!["/mnt/array".into()], ..Default::default() },
+            // mounts-only override with nothing excluded: nothing to lose.
+            BackupTarget { target_type: BackupTargetType::Docker, name: "old".into(), mounts_only: true, ..Default::default() },
+        ];
+        let both = [BackupTargetType::Docker, BackupTargetType::Lxc];
+        // plex was recreated as plex-1; CT 105 still exists.
+        let live = vec![(BackupTargetType::Docker, "plex-1".into()), (BackupTargetType::Lxc, "105".into())];
+        assert_eq!(unmatched_exclusions(&ov, &live, &both), vec![(BackupTargetType::Docker, "plex".to_string())]);
+        // Same name, other type, doesn't count as a match.
+        let wrong_type = vec![(BackupTargetType::Lxc, "plex".into()), (BackupTargetType::Lxc, "105".into())];
+        assert_eq!(unmatched_exclusions(&ov, &wrong_type, &both).len(), 1);
+        // Docker couldn't be listed at all: no Docker warnings.
+        assert!(unmatched_exclusions(&ov, &[(BackupTargetType::Lxc, "105".into())], &[BackupTargetType::Lxc]).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_config_is_never_loaded_for_update() {
+        let p = "/etc/wolfstack/backups.json";
+        let good = r#"{"schedules":[],"entries":[]}"#;
+        assert!(parse_config_for_update(p, Ok(good.into())).is_ok());
+        // Fresh node: no file yet.
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert!(parse_config_for_update(p, Err(missing)).unwrap().schedules.is_empty());
+        // Truncated by a full disk / half-written: refuse, so the writer
+        // can't save its one change over every schedule and exclusion.
+        let err = parse_config_for_update(p, Ok(String::new())).unwrap_err();
+        assert!(err.contains("not overwritten"), "{}", err);
+        assert!(parse_config_for_update(p, Ok(r#"{"schedules":[{"id":"#.into())).is_err());
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no");
+        assert!(parse_config_for_update(p, Err(denied)).is_err());
     }
 
     /// Real-Docker check of the run plan (needs a local docker + debian:trixie-slim;

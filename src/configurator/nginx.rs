@@ -216,26 +216,31 @@ pub fn disable_site(target: &ExecTarget, name: &str) -> Result<String, String> {
     }
 }
 
+/// Ensure standard admin and WolfProxy install paths are visible even under
+/// `sudo`'s `secure_path`, and prefer POSIX `command -v` over `which` (absent
+/// on some minimal images).
+const PROXY_PATH_PREFIX: &str = "PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/opt/wolfproxy/target/release:/opt/wolfproxy\"; export PATH; ";
+
 /// Run config test — tries whichever of nginx/wolfproxy is actually
 /// installed on the target. The earlier version returned the
 /// `nginx: not found` message verbatim because `exec_full` returns
 /// Ok even when the shell reports a missing binary (exit 127). We
-/// now `which` first so a host with only wolfproxy installed reaches
-/// the wolfproxy test path.
+/// now check with `command -v` first so a host with only wolfproxy
+/// installed reaches the wolfproxy test path.
 pub fn test_config(target: &ExecTarget) -> ConfigTestResult {
-    let nginx_present = target.exec("which nginx 2>/dev/null")
+    let nginx_present = target.exec(&format!("{PROXY_PATH_PREFIX}command -v nginx 2>/dev/null"))
         .map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let wolfproxy_present = target.exec("which wolfproxy 2>/dev/null")
+    let wolfproxy_present = target.exec(&format!("{PROXY_PATH_PREFIX}command -v wolfproxy 2>/dev/null"))
         .map(|s| !s.trim().is_empty()).unwrap_or(false);
 
     // Try nginx -t when nginx is actually installed.
     if nginx_present
-        && let Ok((output, stderr, success)) = target.exec_full("nginx -t 2>&1") {
+        && let Ok((output, stderr, success)) = target.exec_full(&format!("{PROXY_PATH_PREFIX}nginx -t 2>&1")) {
             let combined = if stderr.is_empty() { output }
                            else { format!("{}\n{}", output, stderr) };
             // If success, we're done. If failure AND the error is the
             // classic "command not found" race (binary disappeared
-            // between `which` and exec — e.g. mid-uninstall), fall
+            // between `command -v` and exec — e.g. mid-uninstall), fall
             // through to wolfproxy. Otherwise return the real nginx
             // failure to the user.
             if success || !looks_like_command_not_found(&combined) {
@@ -252,7 +257,7 @@ pub fn test_config(target: &ExecTarget) -> ConfigTestResult {
         // 2026-06). On a fixed binary `--test` validates and exits in <1s; on an
         // old one timeout TERMs the stray instead of letting it hang/orphan.
         if let Ok((output, stderr, success)) = target.exec_full(
-            "timeout 10 wolfproxy --test --config /opt/wolfproxy/wolfproxy.toml 2>&1"
+            &format!("{PROXY_PATH_PREFIX}timeout 10 wolfproxy --test --config /opt/wolfproxy/wolfproxy.toml 2>&1")
         ) {
             let combined = if stderr.is_empty() { output }
                            else { format!("{}\n{}", output, stderr) };
@@ -292,14 +297,15 @@ pub fn reload(target: &ExecTarget) -> Result<String, String> {
 
     // Prefer a GRACEFUL reload — these signal the running server to re-read its
     // config without tearing down listeners, so existing connections survive.
-    // nginx reloads gracefully via SIGHUP; wolfproxy *would* too if its unit
-    // grew an ExecReload, but today it has neither an ExecReload nor a SIGHUP
-    // handler, so `systemctl reload wolfproxy` exits non-zero and we drop to the
-    // restart path below.
-    let graceful = target.exec(
-        "systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || systemctl reload wolfproxy 2>/dev/null",
-    );
-    if graceful.is_ok() {
+    // nginx reloads gracefully via SIGHUP. wolfproxy is deliberately NOT tried
+    // here: from v0.4.18 its unit has an ExecReload, but that SIGHUP only swaps
+    // TLS certificates — routing is built at startup — so a "successful"
+    // reload would leave the operator's site edit unapplied. Site changes go
+    // to the restart path below.
+    let wolfproxy_active = target.exec("systemctl is-active --quiet wolfproxy 2>/dev/null").is_ok();
+    if !wolfproxy_active
+        && target.exec("systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null").is_ok()
+    {
         return Ok("Configuration reloaded successfully".to_string());
     }
 

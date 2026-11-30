@@ -80,6 +80,39 @@ impl ReplicationConfig {
         }
     }
 
+    /// The list the prune leg may act on, or `Err` when it cannot be trusted.
+    ///
+    /// `load()` turns a missing, unreadable or unparseable file into an empty
+    /// list, and an empty `keep` tells every peer to DELETE every replica
+    /// this owner ever sent — taking WolfProxy's certificates with them,
+    /// however long they were still valid. An operator who switches the last
+    /// cert off gets a real file holding `{"certs": []}` (`save`), so only a
+    /// file that was actually read and parsed expresses "stop replicating".
+    /// Anything else — the config dir not mounted yet (Unraid appdata), a
+    /// truncated write, a hand-edit typo — must leave the replicas alone.
+    ///
+    /// A missing file is silent (most nodes never replicate anything); a
+    /// file that exists but can't be used is a warning, every pass, because
+    /// replication is stalled until someone fixes it.
+    pub fn load_for_prune() -> Option<Self> {
+        let read = std::fs::read_to_string(CONFIG_PATH);
+        let missing = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        match Self::parse_for_prune(read) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                if !missing {
+                    tracing::warn!("cert replication: {} — NOT pruning any peer's replicas this pass", e);
+                }
+                None
+            }
+        }
+    }
+
+    fn parse_for_prune(read: std::io::Result<String>) -> Result<Self, String> {
+        let text = read.map_err(|e| format!("cannot read {}: {}", CONFIG_PATH, e))?;
+        serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {}", CONFIG_PATH, e))
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         crate::paths::write_secure(CONFIG_PATH, json)
@@ -493,6 +526,21 @@ fn validate_private_key(body: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_list_requires_a_file_that_was_read_and_parsed() {
+        // Operator switched the last cert off: a real, empty list — prune.
+        let off = ReplicationConfig::parse_for_prune(Ok("{\"certs\": []}".into())).unwrap();
+        assert!(off.certs.is_empty());
+        let on = ReplicationConfig::parse_for_prune(Ok("{\"certs\": [\"example.com\"]}".into())).unwrap();
+        assert_eq!(on.certs, vec!["example.com".to_string()]);
+        // Missing / unmounted config dir: never an instruction to delete.
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert!(ReplicationConfig::parse_for_prune(Err(missing)).is_err());
+        // Truncated by a full disk, or hand-edit typo: same.
+        assert!(ReplicationConfig::parse_for_prune(Ok(String::new())).is_err());
+        assert!(ReplicationConfig::parse_for_prune(Ok("{\"certs\": [\"exa".into())).is_err());
+    }
 
     #[test]
     fn rejects_path_traversal_names() {

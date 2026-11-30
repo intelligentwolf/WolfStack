@@ -367,6 +367,7 @@ mod tests {
     #[test]
     fn memfd_copy_of_the_expected_binary_is_verified() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
         // A real process executing from a memfd named "lxc-attach", the way
         // LXC's rexec.c builds it: copy the binary in, then exec the memfd.
         // /usr/bin/sleep stands in for lxc-attach so this runs on any host.
@@ -379,7 +380,14 @@ mod tests {
         // SAFETY: freshly returned descriptor, owned here.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         std::io::Write::write_all(&mut std::fs::File::from(fd.try_clone().unwrap()), &src).unwrap();
+        // argv[0] "sleep": on hosts where /usr/bin/sleep is the uutils
+        // multicall binary (Ubuntu 25.10+, incl. the ubuntu-26.04 CI image),
+        // the utility is chosen from argv[0]. Exec'd as /proc/self/fd/N it
+        // didn't recognise the name and exited at once, so the hash read hit
+        // a dead process and v25.50.1's release build failed. GNU sleep
+        // ignores argv[0], so this is a no-op there.
         let mut child = std::process::Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .arg0("sleep")
             .arg("30").spawn().expect("exec memfd");
         let pid = child.id();
         let exe = (0..200).find_map(|_| {
