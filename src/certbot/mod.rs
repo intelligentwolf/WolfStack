@@ -834,17 +834,19 @@ pub fn delete(name: &str) -> Result<String, String> {
 /// admin presumably runs the webserver out-of-band and will reload it
 /// themselves.
 ///
-/// WolfProxy reads its certificates ONCE, at startup, and its unit has no
-/// ExecReload, so `systemctl reload wolfproxy` fails and changes nothing.
-/// This used to ignore that failure and return Ok — so every renewal, newly
-/// issued cert and replica pushed from a peer sat on disk while WolfProxy
-/// kept serving whatever it loaded at boot (or, for a name whose files were
-/// missing at boot, another site's certificate — which browsers reject with
-/// a `BadCertificate` alert). When the reload is refused, WolfProxy is now
-/// restarted, but only if a certificate under `/etc/letsencrypt/live` is
-/// newer than the running process: the daily renew pass calls this every
-/// day, and must not bounce every connection through the proxy when
-/// nothing changed.
+/// WolfProxy before v0.4.18 reads its certificates ONCE, at startup, and its
+/// unit has no ExecReload, so `systemctl reload wolfproxy` failed and changed
+/// nothing. This used to ignore that failure and return Ok — so every
+/// renewal, newly issued cert and replica pushed from a peer sat on disk
+/// while WolfProxy kept serving whatever it loaded at boot (or, for a name
+/// whose files were missing at boot, another site's certificate — which
+/// browsers reject with a `BadCertificate` alert).
+///
+/// Now: a v0.4.18+ WolfProxy is sent SIGHUP and swaps its certificates in
+/// place. An older one is restarted, but only if a certificate under
+/// `/etc/letsencrypt/live` is newer than the running process: the daily
+/// renew pass calls this every day, and must not bounce every connection
+/// through the proxy when nothing changed.
 pub(crate) fn reload_proxy(cfg: &CertbotConfig) -> Result<(), String> {
     if !cfg.reload_cmd.is_empty() {
         let status = Command::new("sh").arg("-c").arg(&cfg.reload_cmd).status();
@@ -855,11 +857,21 @@ pub(crate) fn reload_proxy(cfg: &CertbotConfig) -> Result<(), String> {
         };
     }
     if service_active("wolfproxy") {
-        let reloaded = Command::new("systemctl").args(["reload", "wolfproxy"]).output()
-            .map(|o| o.status.success()).unwrap_or(false);
-        if reloaded {
-            return Ok(());
-        }
+        // v0.4.18+ reloads its certificates on SIGHUP without dropping a
+        // connection. Signalled directly rather than via `systemctl reload`:
+        // units installed before v0.4.18 have no ExecReload, and
+        // `systemctl kill --kill-whom` needs systemd 254 (Debian 12 ships
+        // 252). Never signal an older build — it has no SIGHUP handler, and
+        // the default action would kill it.
+        if let Some(pid) = wolfproxy_main_pid()
+            && running_wolfproxy_reloads_on_hup(pid) {
+                // SAFETY: plain kill(2) on a pid systemd reports as the unit's
+                // main process; no memory is shared or touched.
+                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) } == 0 {
+                    return Ok(());
+                }
+                tracing::warn!("certbot: SIGHUP to WolfProxy (pid {}) failed: {}", pid, std::io::Error::last_os_error());
+            }
         return restart_wolfproxy_if_stale();
     }
     if service_active("nginx") {
@@ -932,29 +944,73 @@ fn newest_live_cert_mtime(live_dir: &Path) -> Option<std::time::SystemTime> {
 }
 
 /// When the running WolfProxy started, from systemd's MainPID and
-/// `/proc/<pid>/stat` field 22 (`starttime`, clock ticks after boot) plus
-/// `btime` from `/proc/stat` — both defined in proc(5).
+/// `/proc/<pid>/stat` field 22 (`starttime`, CLOCK_BOOTTIME ticks) anchored
+/// against current `CLOCK_BOOTTIME` and `SystemTime::now()` so sub-second
+/// precision is preserved after `sleep 1; systemctl restart wolfproxy`.
 fn wolfproxy_started_at() -> Option<std::time::SystemTime> {
-    let out = Command::new("systemctl").args(["show", "-p", "MainPID", "--value", "wolfproxy"]).output().ok()?;
-    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|p| *p > 0)?;
+    let pid = wolfproxy_main_pid()?;
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let boot = std::fs::read_to_string("/proc/stat").ok()?;
-    // SAFETY: sysconf has no preconditions; it only reads a constant.
+    // SAFETY: sysconf has no preconditions; clock_gettime writes a stack timespec.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    process_start_time(&stat, &boot, ticks)
+    let mut bt = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut bt) } != 0 || bt.tv_sec < 0 {
+        return None;
+    }
+    let now_boottime = std::time::Duration::new(bt.tv_sec as u64, bt.tv_nsec as u32);
+    process_start_time_from_boottime(&stat, ticks, now_boottime, std::time::SystemTime::now())
 }
 
-fn process_start_time(proc_pid_stat: &str, proc_stat: &str, clk_tck: libc::c_long) -> Option<std::time::SystemTime> {
+/// systemd's MainPID for wolfproxy.service (`0` — not running — is None).
+fn wolfproxy_main_pid() -> Option<u32> {
+    let out = Command::new("systemctl").args(["show", "-p", "MainPID", "--value", "wolfproxy"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|p| *p > 0)
+}
+
+/// First WolfProxy release with the SIGHUP certificate reload.
+const WOLFPROXY_HUP_RELOAD_SINCE: (u64, u64, u64) = (0, 4, 18);
+
+/// Does the RUNNING WolfProxy reload certificates on SIGHUP?
+///
+/// Asks the process's own executable (`/proc/<pid>/exe`), not the file on
+/// disk: after an upgrade that hasn't been restarted yet, the disk binary is
+/// new while the running one is old and would die on SIGHUP. `timeout`
+/// bounds the probe — pre-v0.4.7 builds ignored `--version` and started a
+/// server (see networking::router::proxy_runtime::wolfproxy_version_ok).
+fn running_wolfproxy_reloads_on_hup(pid: u32) -> bool {
+    let out = match Command::new("timeout").args(["5", &format!("/proc/{pid}/exe"), "--version"]).output() {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    parse_wolfproxy_version(&String::from_utf8_lossy(&out.stdout))
+        .is_some_and(|v| v >= WOLFPROXY_HUP_RELOAD_SINCE)
+}
+
+/// `wolfproxy 0.4.18` → (0, 4, 18). The format is WolfProxy's own
+/// `println!("wolfproxy {}", CARGO_PKG_VERSION)`.
+fn parse_wolfproxy_version(out: &str) -> Option<(u64, u64, u64)> {
+    let v = out.trim().strip_prefix("wolfproxy ")?;
+    let mut parts = v.split('.').map(|p| p.trim().parse::<u64>());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) => Some((a, b, c)),
+        _ => None,
+    }
+}
+
+fn process_start_time_from_boottime(
+    proc_pid_stat: &str,
+    clk_tck: libc::c_long,
+    now_boottime: std::time::Duration,
+    now_realtime: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
     if clk_tck <= 0 { return None; }
     // `comm` (field 2) is in parentheses and may itself contain spaces or
     // ')', so count fields from the LAST ')': the next field is #3.
     let after_comm = &proc_pid_stat[proc_pid_stat.rfind(')')? + 1..];
-    let start_ticks: u64 = after_comm.split_whitespace().nth(22 - 3)?.parse().ok()?;
-    let btime: u64 = proc_stat.lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .trim().parse().ok()?;
-    let secs = btime + start_ticks / clk_tck as u64;
-    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    let start_ticks: u128 = after_comm.split_whitespace().nth(22 - 3)?.parse().ok()?;
+    let start_ns = start_ticks.checked_mul(1_000_000_000)?.checked_div(clk_tck as u128)?;
+    let start_boottime = std::time::Duration::from_nanos(u64::try_from(start_ns).ok()?);
+    let age = now_boottime.saturating_sub(start_boottime);
+    now_realtime.checked_sub(age)
 }
 
 /// Called by the daily background task in main.rs. Runs renew across
@@ -2291,14 +2347,33 @@ mod tests {
     fn wolfproxy_start_time_comes_from_proc_stat_field_22() {
         // Real /proc/<pid>/stat shape; comm deliberately contains ") " to
         // prove fields are counted from the LAST ')'.
-        let stat = "1607898 (wolf) proxy) S 1 1607898 1607898 0 -1 4194560 120 0 0 0 0 0 0 0 20 0 1 0 33839210 6467584 561";
-        let boot = "cpu  1 2 3\nbtime 1764000000\nprocesses 99\n";
-        let t = process_start_time(stat, boot, 100).unwrap();
-        // 33839210 ticks / 100 Hz = 338392 s after boot.
-        assert_eq!(t, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1764000000 + 338392));
-        assert!(process_start_time(stat, "no btime here", 100).is_none());
-        assert!(process_start_time(stat, boot, 0).is_none());
-        assert!(process_start_time("garbage", boot, 100).is_none());
+        let stat = "1607898 (wolf) proxy) S 1 1607898 1607898 0 -1 4194560 120 0 0 0 0 0 0 0 20 0 1 0 33839215 6467584 561";
+        let now_bt = std::time::Duration::from_millis(338_393_400);
+        let now_rt = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_764_338_393_400);
+        let t = process_start_time_from_boottime(stat, 100, now_bt, now_rt).unwrap();
+        // 33839215 ticks / 100 Hz = 338392.150 s after boot -> 1_764_338_392.150 s realtime.
+        assert_eq!(t, std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_764_338_392_150));
+        // Sub-second precision: a cert written 250ms before the restart must not trigger another restart.
+        let earlier_cert = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_764_338_391_900);
+        assert!(!needs_restart(t, Some(earlier_cert)));
+
+        assert!(process_start_time_from_boottime(stat, 0, now_bt, now_rt).is_none());
+        assert!(process_start_time_from_boottime(stat, -1, now_bt, now_rt).is_none());
+        assert!(process_start_time_from_boottime("garbage", 100, now_bt, now_rt).is_none());
+    }
+
+    #[test]
+    fn only_wolfproxy_0_4_18_and_later_is_sent_sighup() {
+        assert_eq!(parse_wolfproxy_version("wolfproxy 0.4.18\n"), Some((0, 4, 18)));
+        assert!(parse_wolfproxy_version("wolfproxy 0.4.18").unwrap() >= WOLFPROXY_HUP_RELOAD_SINCE);
+        assert!(parse_wolfproxy_version("wolfproxy 0.5.0").unwrap() >= WOLFPROXY_HUP_RELOAD_SINCE);
+        assert!(parse_wolfproxy_version("wolfproxy 0.4.17").unwrap() < WOLFPROXY_HUP_RELOAD_SINCE,
+            "0.4.17 has no SIGHUP handler — the signal would kill it");
+        assert!(parse_wolfproxy_version("wolfproxy 0.4.9").unwrap() < WOLFPROXY_HUP_RELOAD_SINCE);
+        // Unparseable output (pre-0.4.7 banner, prerelease suffix): never signal.
+        assert_eq!(parse_wolfproxy_version("WolfProxy - Nginx Proxy Replacement"), None);
+        assert_eq!(parse_wolfproxy_version("wolfproxy 0.4.18-rc1"), None);
+        assert_eq!(parse_wolfproxy_version(""), None);
     }
 
     #[test]

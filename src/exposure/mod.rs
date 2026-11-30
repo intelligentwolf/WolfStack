@@ -398,11 +398,13 @@ pub fn cleanup_local_conf(id: &str) {
         id
     );
     let _ = t.exec(&format!("rm -f '{}'", path.replace('\'', "'\\''")));
-    let _ = t.exec(
-        "nginx -t >/dev/null 2>&1 && \
-         (nginx -s reload 2>/dev/null || systemctl reload nginx 2>/dev/null || \
-          systemctl reload wolfproxy 2>/dev/null) || true",
-    );
+    // Reload/restart only when a proxy runtime is active, using
+    // configurator::nginx::reload so WolfProxy-only hosts validate via
+    // `wolfproxy --test` and restart WolfProxy (its SIGHUP reload only swaps
+    // TLS certificates, not removed server blocks).
+    if crate::networking::router::proxy_runtime::detect_runtime().active_runtime().is_some() {
+        let _ = crate::configurator::nginx::reload(&t);
+    }
 }
 
 /// The public URL an exposed proxy serves on.

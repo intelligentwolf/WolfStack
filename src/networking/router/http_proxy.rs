@@ -413,25 +413,13 @@ fn test_and_reload(
     runtime_kind: &str,
     warnings: &mut Vec<String>,
 ) {
-    // nginx -t works in both Host and container; it's a config
-    // syntax check that doesn't bind ports.
-    match target.exec("nginx -t 2>&1") {
-        Ok(out) => {
-            // Success — nginx -t emits "configuration file ... test is
-            // successful" to stderr or stdout depending on version.
-            // We only treat a non-zero exit as failure here; if the
-            // exec ran clean, push on.
-            let _ = out;
-        }
-        Err(e) => {
+    if runtime_kind == "container" {
+        // Containers have nginx-only. Validate and reload via signal inside
+        // the namespace; wolfproxy-in-container isn't a v23.2 scenario.
+        if let Err(e) = target.exec("nginx -t 2>&1") {
             warnings.push(format!("nginx -t failed: {}", e.trim()));
             return;
         }
-    }
-
-    if runtime_kind == "container" {
-        // Containers have nginx-only. Reload via signal inside the
-        // namespace; wolfproxy-in-container isn't a v23.2 scenario.
         if let Err(e) = target.exec("nginx -s reload") {
             warnings.push(format!("nginx -s reload (in container) failed: {}", e.trim()));
         }
@@ -444,6 +432,11 @@ fn test_and_reload(
         warnings.push("no_runtime: nginx/wolfproxy not installed on this node. Install one via Settings → HTTP Proxies, then re-apply.".into());
         return;
     }
+    let test = crate::configurator::nginx::test_config(target);
+    if !test.success {
+        warnings.push(format!("config test failed: {}", test.output.trim()));
+        return;
+    }
     let unit = match status.active_runtime() {
         Some(u) => u,
         None => {
@@ -451,6 +444,22 @@ fn test_and_reload(
             return;
         }
     };
+    if unit == "wolfproxy" {
+        // WolfProxy builds its routing at startup; its SIGHUP (ExecReload,
+        // v0.4.18+) only swaps TLS certificates, so a "successful" reload
+        // would leave this proxy change unapplied. Restart instead — detached
+        // and delayed, as configurator::nginx::reload does, so an operator
+        // whose browser reaches WolfStack through this proxy gets the response.
+        if let Err(e) = target.exec(
+            "nohup sh -c 'sleep 1; systemctl restart wolfproxy' >/dev/null 2>&1 </dev/null &",
+        ) {
+            warnings.push(format!(
+                "could not schedule a WolfProxy restart: {}. Run `sudo systemctl restart wolfproxy` to apply the change.",
+                e.trim()
+            ));
+        }
+        return;
+    }
     if let Err(e) = target.exec(&format!("systemctl reload {}", unit)) {
         warnings.push(format!(
             "systemctl reload {} failed: {}. Try `sudo systemctl restart {}` if reload isn't supported on your build.",
