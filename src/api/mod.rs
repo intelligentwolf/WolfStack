@@ -10328,9 +10328,6 @@ pub async fn reconcile_cert_replication(
     let sid = self_id.clone();
     let shost = self_hostname.clone();
     let (keep, bundles) = match tokio::task::spawn_blocking(move || {
-        let cfg = crate::certbot::replication::ReplicationConfig::load();
-        let replicas = crate::certbot::replication::ReplicaStore::load();
-        let mut bundles = Vec::new();
         // `keep` is the CONFIGURED list, deliberately not "the ones we
         // managed to read". Deriving it from successful reads would mean
         // a transient IO error dropped the name from `keep` and the prune
@@ -10338,7 +10335,15 @@ pub async fn reconcile_cert_replication(
         // must express operator intent ("stop replicating this"), never a
         // momentary local failure — so cert deletion removes the name
         // from this config instead (see certs_delete).
-        let keep = cfg.certs.clone();
+        //
+        // The same holds for the config file itself: `None` (unreadable,
+        // unparseable, config dir not mounted yet) means "don't prune this
+        // pass" — and with no readable list there is nothing to push either.
+        let cfg = crate::certbot::replication::ReplicationConfig::load_for_prune();
+        let keep = cfg.as_ref().map(|c| c.certs.clone());
+        let cfg = cfg.unwrap_or_default();
+        let replicas = crate::certbot::replication::ReplicaStore::load();
+        let mut bundles = Vec::new();
         for name in &cfg.certs {
             // A replica must never be re-replicated onward — the owner
             // is the node holding the certbot renewal config. Without
@@ -10442,7 +10447,9 @@ pub async fn reconcile_cert_replication(
             }
         }
 
-        // Prune whatever this owner no longer replicates.
+        // Prune whatever this owner no longer replicates — only when the
+        // replicate list was actually read (see `keep` above).
+        let Some(keep) = keep.as_ref() else { continue };
         let prune_body = serde_json::json!({ "source_node_id": self_id, "keep": keep }).to_string();
         for url in build_node_urls(&node.address, node.port, "/api/certs/replication/prune") {
             match client.post(&url)
@@ -30259,29 +30266,18 @@ fn apply_config_bundle(
     }
 
     // Backup config (schedules only)
-    if let Some(val) = obj.get("backup_config") {
-        // Merge schedules into existing config, keeping existing entries
-        let mut config = backup::load_config();
-        if let Some(schedules) = val.get("schedules").and_then(|v| v.as_array())
-            && let Ok(imported_schedules) = serde_json::from_value::<Vec<backup::BackupSchedule>>(
-                serde_json::Value::Array(schedules.clone())
-            ) {
-                let existing_ids: std::collections::HashSet<String> =
-                    config.schedules.iter().map(|s| s.id.clone()).collect();
-                let mut added = 0;
-                for schedule in imported_schedules {
-                    if !existing_ids.contains(&schedule.id) {
-                        config.schedules.push(schedule);
-                        added += 1;
-                    }
-                }
-                if let Err(e) = backup::save_config(&config) {
-                    errors.push(format!("backup schedules: {}", e));
-                } else {
-                    imported.push(format!("{} backup schedules", added));
-                }
+    if let Some(val) = obj.get("backup_config")
+        && let Some(schedules) = val.get("schedules").and_then(|v| v.as_array())
+        && let Ok(imported_schedules) = serde_json::from_value::<Vec<backup::BackupSchedule>>(
+            serde_json::Value::Array(schedules.clone())
+        ) {
+            // Merged into the existing config (entries kept), under the
+            // backup config lock — see backup::add_missing_schedules.
+            match backup::add_missing_schedules(imported_schedules) {
+                Ok(added) => imported.push(format!("{} backup schedules", added)),
+                Err(e) => errors.push(format!("backup schedules: {}", e)),
             }
-    }
+        }
 
     // PBS config
     if let Some(val) = obj.get("pbs_config") {

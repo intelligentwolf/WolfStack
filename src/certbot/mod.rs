@@ -829,10 +829,22 @@ pub fn delete(name: &str) -> Result<String, String> {
 }
 
 /// Reload WolfProxy / nginx so the new cert is served. Prefers
-/// `systemctl reload wolfproxy` if the service is present, falls back
-/// to nginx, and honours an explicit `reload_cmd` override. No-op on
-/// systems running neither — the admin presumably runs the webserver
-/// out-of-band and will reload it themselves.
+/// WolfProxy if the service is active, falls back to nginx, and honours an
+/// explicit `reload_cmd` override. No-op on systems running neither — the
+/// admin presumably runs the webserver out-of-band and will reload it
+/// themselves.
+///
+/// WolfProxy reads its certificates ONCE, at startup, and its unit has no
+/// ExecReload, so `systemctl reload wolfproxy` fails and changes nothing.
+/// This used to ignore that failure and return Ok — so every renewal, newly
+/// issued cert and replica pushed from a peer sat on disk while WolfProxy
+/// kept serving whatever it loaded at boot (or, for a name whose files were
+/// missing at boot, another site's certificate — which browsers reject with
+/// a `BadCertificate` alert). When the reload is refused, WolfProxy is now
+/// restarted, but only if a certificate under `/etc/letsencrypt/live` is
+/// newer than the running process: the daily renew pass calls this every
+/// day, and must not bounce every connection through the proxy when
+/// nothing changed.
 pub(crate) fn reload_proxy(cfg: &CertbotConfig) -> Result<(), String> {
     if !cfg.reload_cmd.is_empty() {
         let status = Command::new("sh").arg("-c").arg(&cfg.reload_cmd).status();
@@ -842,17 +854,107 @@ pub(crate) fn reload_proxy(cfg: &CertbotConfig) -> Result<(), String> {
             Err(e) => Err(format!("reload_cmd spawn: {e}")),
         };
     }
-    for service in ["wolfproxy", "nginx"] {
-        let active = Command::new("systemctl")
-            .args(["is-active", service]).output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
-            .unwrap_or(false);
-        if active {
-            let _ = Command::new("systemctl").args(["reload", service]).status();
+    if service_active("wolfproxy") {
+        let reloaded = Command::new("systemctl").args(["reload", "wolfproxy"]).output()
+            .map(|o| o.status.success()).unwrap_or(false);
+        if reloaded {
             return Ok(());
         }
+        return restart_wolfproxy_if_stale();
+    }
+    if service_active("nginx") {
+        let _ = Command::new("systemctl").args(["reload", "nginx"]).status();
     }
     Ok(())
+}
+
+fn service_active(service: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", service]).output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false)
+}
+
+/// Restart WolfProxy when it is serving certificates older than the ones on
+/// disk. The config is validated first (`wolfproxy --test`), so a broken
+/// site file can never turn a cert refresh into a proxy that won't start.
+fn restart_wolfproxy_if_stale() -> Result<(), String> {
+    let Some(started) = wolfproxy_started_at() else {
+        // Can't tell when it started: don't bounce it blind.
+        return Err("WolfProxy did not accept a reload and its start time could not be read — restart it to serve the current certificates".into());
+    };
+    let newest = newest_live_cert_mtime(Path::new(LE_LIVE_DIR));
+    if !needs_restart(started, newest) {
+        return Ok(());
+    }
+    let test = crate::configurator::nginx::test_config(&crate::configurator::ExecTarget::Host);
+    if !test.success {
+        return Err(format!(
+            "WolfProxy is serving out-of-date certificates but its config fails the test, so it was not restarted:\n{}",
+            test.output
+        ));
+    }
+    // Detached, after a 1s delay, for the same reason as
+    // configurator::nginx::reload: when the operator's browser reaches
+    // WolfStack THROUGH this proxy, a synchronous restart here severs the very
+    // connection carrying the "certificate issued" response.
+    let status = Command::new("sh")
+        .args(["-c", "nohup sh -c 'sleep 1; systemctl restart wolfproxy' >/dev/null 2>&1 </dev/null &"])
+        .status()
+        .map_err(|e| format!("schedule WolfProxy restart: {e}"))?;
+    if !status.success() {
+        return Err(format!("scheduling the WolfProxy restart exited {}", status));
+    }
+    tracing::info!("certbot: restarting WolfProxy so it serves the current certificates (it cannot reload them in place)");
+    Ok(())
+}
+
+/// True when some certificate file changed after the process started.
+fn needs_restart(started: std::time::SystemTime, newest_cert: Option<std::time::SystemTime>) -> bool {
+    newest_cert.is_some_and(|m| m > started)
+}
+
+/// Newest mtime of any `fullchain.pem` / `privkey.pem` under the live dir.
+/// `metadata` follows certbot's live→archive symlinks, so a renewal (which
+/// adds a new archive file and repoints the link) counts, as does a replica
+/// written in place.
+fn newest_live_cert_mtime(live_dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(live_dir).ok()?.flatten() {
+        for file in ["fullchain.pem", "privkey.pem"] {
+            if let Ok(m) = std::fs::metadata(entry.path().join(file)).and_then(|m| m.modified())
+                && newest.is_none_or(|n| m > n) {
+                    newest = Some(m);
+                }
+        }
+    }
+    newest
+}
+
+/// When the running WolfProxy started, from systemd's MainPID and
+/// `/proc/<pid>/stat` field 22 (`starttime`, clock ticks after boot) plus
+/// `btime` from `/proc/stat` — both defined in proc(5).
+fn wolfproxy_started_at() -> Option<std::time::SystemTime> {
+    let out = Command::new("systemctl").args(["show", "-p", "MainPID", "--value", "wolfproxy"]).output().ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|p| *p > 0)?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let boot = std::fs::read_to_string("/proc/stat").ok()?;
+    // SAFETY: sysconf has no preconditions; it only reads a constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    process_start_time(&stat, &boot, ticks)
+}
+
+fn process_start_time(proc_pid_stat: &str, proc_stat: &str, clk_tck: libc::c_long) -> Option<std::time::SystemTime> {
+    if clk_tck <= 0 { return None; }
+    // `comm` (field 2) is in parentheses and may itself contain spaces or
+    // ')', so count fields from the LAST ')': the next field is #3.
+    let after_comm = &proc_pid_stat[proc_pid_stat.rfind(')')? + 1..];
+    let start_ticks: u64 = after_comm.split_whitespace().nth(22 - 3)?.parse().ok()?;
+    let btime: u64 = proc_stat.lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim().parse().ok()?;
+    let secs = btime + start_ticks / clk_tck as u64;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
 }
 
 /// Called by the daily background task in main.rs. Runs renew across
@@ -2183,6 +2285,43 @@ mod tests {
         assert!(row.apt.is_some(),    "digitalocean apt name regressed to None");
         assert!(row.dnf.is_some(),    "digitalocean dnf name regressed to None");
         assert!(row.pacman.is_some(), "digitalocean pacman name regressed to None");
+    }
+
+    #[test]
+    fn wolfproxy_start_time_comes_from_proc_stat_field_22() {
+        // Real /proc/<pid>/stat shape; comm deliberately contains ") " to
+        // prove fields are counted from the LAST ')'.
+        let stat = "1607898 (wolf) proxy) S 1 1607898 1607898 0 -1 4194560 120 0 0 0 0 0 0 0 20 0 1 0 33839210 6467584 561";
+        let boot = "cpu  1 2 3\nbtime 1764000000\nprocesses 99\n";
+        let t = process_start_time(stat, boot, 100).unwrap();
+        // 33839210 ticks / 100 Hz = 338392 s after boot.
+        assert_eq!(t, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1764000000 + 338392));
+        assert!(process_start_time(stat, "no btime here", 100).is_none());
+        assert!(process_start_time(stat, boot, 0).is_none());
+        assert!(process_start_time("garbage", boot, 100).is_none());
+    }
+
+    #[test]
+    fn wolfproxy_restarts_only_for_certs_newer_than_the_process() {
+        let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let later = started + std::time::Duration::from_secs(5);
+        let earlier = started - std::time::Duration::from_secs(5);
+        assert!(needs_restart(started, Some(later)), "a cert written after start must be picked up");
+        assert!(!needs_restart(started, Some(earlier)), "the daily pass must not bounce an up-to-date proxy");
+        assert!(!needs_restart(started, None));
+    }
+
+    #[test]
+    fn newest_live_cert_follows_files_in_lineage_dirs() {
+        let d = std::env::temp_dir().join(format!("ws-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a.example")).unwrap();
+        assert!(newest_live_cert_mtime(&d).is_none(), "no pem files yet");
+        std::fs::write(d.join("a.example/fullchain.pem"), "x").unwrap();
+        std::fs::write(d.join("README"), "not a lineage").unwrap();
+        assert!(newest_live_cert_mtime(&d).is_some());
+        assert!(newest_live_cert_mtime(&d.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
