@@ -162,6 +162,12 @@ pub async fn sample_containers_now_async(timeout: Duration) -> Vec<ContainerDisk
 pub struct ContainerPresence {
     pub docker: Option<std::collections::HashSet<String>>,
     pub lxc: Option<std::collections::HashSet<String>>,
+    /// Docker short IDs (`"docker:<id12>"`) from `docker ps -a --no-trunc`.
+    pub docker_ids: Option<std::collections::HashSet<String>>,
+    /// Proxmox LXC VMIDs (`"pve:<vmid>"`) from `pct list`.
+    pub pve_vmids: Option<std::collections::HashSet<String>>,
+    /// Native LXC container names (`"lxc:<name>"`) from `lxc_storage_paths()`.
+    pub native_lxc: Option<std::collections::HashSet<String>>,
 }
 
 /// Finding types whose resource_id is a container [`resource_id`] built from
@@ -176,9 +182,23 @@ pub const PRESENCE_RETIRABLE_DOCKER: &[&str] = &[
 pub const PRESENCE_RETIRABLE_LXC: &[&str] = &["lxc_storage_fill_eta"];
 
 pub fn container_presence_now() -> ContainerPresence {
+    let (docker, docker_ids) = if crate::containers::has_docker_cached() {
+        docker_presence()
+    } else {
+        (None, None)
+    };
+    let (lxc, pve_vmids, native_lxc) = if crate::containers::has_lxc_cached() {
+        let lp = lxc_presence();
+        (lp.lxc, lp.pve_vmids, lp.native_lxc)
+    } else {
+        (None, None, None)
+    };
     ContainerPresence {
-        docker: if crate::containers::has_docker_cached() { docker_names() } else { None },
-        lxc: if crate::containers::has_lxc_cached() { lxc_names() } else { None },
+        docker,
+        lxc,
+        docker_ids,
+        pve_vmids,
+        native_lxc,
     }
 }
 
@@ -200,36 +220,82 @@ pub async fn container_presence_now_async(timeout: Duration) -> ContainerPresenc
     }
 }
 
-/// `docker ps -a` names. `Names` is the column `containers::docker_list` uses
-/// for `ContainerInfo.name`. A non-zero exit (daemon down, socket refused) is
-/// "couldn't tell".
-fn docker_names() -> Option<std::collections::HashSet<String>> {
-    let o = std::process::Command::new("docker")
-        .args(["ps", "-a", "--format", "{{.Names}}"])
-        .output().ok()?;
-    if !o.status.success() { return None; }
-    Some(parse_name_lines(&String::from_utf8_lossy(&o.stdout), Runtime::Docker))
+/// One `docker ps -a --no-trunc` call yielding both `docker:<name>` and
+/// `docker:<id12>` resource sets. A non-zero exit (daemon down, socket
+/// refused) yields `(None, None)` ("couldn't tell").
+fn docker_presence() -> (Option<std::collections::HashSet<String>>, Option<std::collections::HashSet<String>>) {
+    let Ok(o) = std::process::Command::new("docker")
+        .args(["ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}"])
+        .output() else { return (None, None); };
+    if !o.status.success() { return (None, None); }
+    let (names, ids) = parse_docker_ps_lines(&String::from_utf8_lossy(&o.stdout));
+    (Some(names), Some(ids))
 }
 
+fn parse_docker_ps_lines(text: &str) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut names = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let Some((id, name)) = trimmed.split_once('\t') else { continue };
+        let id = id.trim();
+        let name = name.trim();
+        if !id.is_empty() {
+            let short: String = id.chars().take(12).collect();
+            ids.insert(format!("docker:{}", short));
+        }
+        if !name.is_empty() {
+            names.insert(resource_id(Runtime::Docker, name));
+        }
+    }
+    (names, ids)
+}
+
+#[cfg(test)]
 fn parse_name_lines(text: &str, runtime: Runtime) -> std::collections::HashSet<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty())
         .map(|n| resource_id(runtime, n))
         .collect()
 }
 
-/// LXC names, matching `containers::lxc_list_all`: on Proxmox (`pct` on PATH)
-/// the name is the VMID from `pct list`; on native LXC it is every
-/// sub-directory holding a `config` file under every registered storage path.
-/// One unreadable storage path makes the whole listing "couldn't tell" — a
-/// container on an unmounted disk must not read as destroyed.
-fn lxc_names() -> Option<std::collections::HashSet<String>> {
+struct LxcPresence {
+    lxc: Option<std::collections::HashSet<String>>,
+    pve_vmids: Option<std::collections::HashSet<String>>,
+    native_lxc: Option<std::collections::HashSet<String>>,
+}
+
+/// LXC names and VMIDs: on Proxmox (`pct` on PATH) `lxc` holds `lxc:<vmid>`
+/// and `pve_vmids` holds `pve:<vmid>`; `native_lxc` holds `lxc:<name>` from
+/// `lxc_storage_paths()` whenever all paths are readable. One unreadable
+/// storage path yields `None` for `native_lxc` (and for `lxc` off Proxmox) —
+/// a container on an unmounted disk must not read as destroyed.
+fn lxc_presence() -> LxcPresence {
     let is_proxmox = std::process::Command::new("which").arg("pct").output()
         .map(|o| o.status.success()).unwrap_or(false);
+    let native_lxc = native_lxc_names();
     if is_proxmox {
-        let o = std::process::Command::new("pct").arg("list").output().ok()?;
-        if !o.status.success() { return None; }
-        return Some(parse_pct_list_vmids(&String::from_utf8_lossy(&o.stdout)));
+        let Ok(o) = std::process::Command::new("pct").arg("list").output() else {
+            return LxcPresence { lxc: None, pve_vmids: None, native_lxc };
+        };
+        if !o.status.success() {
+            return LxcPresence { lxc: None, pve_vmids: None, native_lxc };
+        }
+        let body = String::from_utf8_lossy(&o.stdout);
+        return LxcPresence {
+            lxc: Some(parse_pct_list_vmids(&body)),
+            pve_vmids: Some(parse_pct_list_with_prefix(&body, "pve:")),
+            native_lxc,
+        };
     }
+    LxcPresence {
+        lxc: native_lxc.clone(),
+        pve_vmids: None,
+        native_lxc,
+    }
+}
+
+fn native_lxc_names() -> Option<std::collections::HashSet<String>> {
     let mut out = std::collections::HashSet::new();
     for base in crate::containers::lxc_storage_paths() {
         let dir = std::fs::read_dir(&base).ok()?;
@@ -245,13 +311,17 @@ fn lxc_names() -> Option<std::collections::HashSet<String>> {
     Some(out)
 }
 
+fn parse_pct_list_with_prefix(text: &str, prefix: &str) -> std::collections::HashSet<String> {
+    text.lines().skip(1)
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|vmid| format!("{}{}", prefix, vmid))
+        .collect()
+}
+
 /// First column of `pct list` after the `VMID Status Lock Name` header — the
 /// same column `containers::pct_list_all` uses as `ContainerInfo.name`.
 fn parse_pct_list_vmids(text: &str) -> std::collections::HashSet<String> {
-    text.lines().skip(1)
-        .filter_map(|l| l.split_whitespace().next())
-        .map(|vmid| resource_id(Runtime::Lxc, vmid))
-        .collect()
+    parse_pct_list_with_prefix(text, "lxc:")
 }
 
 /// Convert a [`crate::containers::ContainerInfo`] into a
@@ -567,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn pct_list_vmids_are_lxc_resource_ids_including_locked_rows() {
+    fn pct_list_vmids_are_lxc_and_pve_resource_ids_including_locked_rows() {
         // Shape from `containers::pct_list_all`: header, then
         // VMID Status [Lock] Name. The lock column must not shift the VMID.
         let text = "VMID       Status     Lock         Name\n\
@@ -577,6 +647,23 @@ mod tests {
         let want: std::collections::HashSet<String> =
             ["lxc:101", "lxc:138"].iter().map(|s| s.to_string()).collect();
         assert_eq!(got, want);
+        let pve = parse_pct_list_with_prefix(text, "pve:");
+        let want_pve: std::collections::HashSet<String> =
+            ["pve:101", "pve:138"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(pve, want_pve);
+    }
+
+    #[test]
+    fn docker_ps_lines_parse_both_names_and_short_ids() {
+        let text = "8d547f4f161daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tollama\n\
+                    112233445566bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tcuda-app\n\n";
+        let (names, ids) = parse_docker_ps_lines(text);
+        let want_names: std::collections::HashSet<String> =
+            ["docker:ollama", "docker:cuda-app"].iter().map(|s| s.to_string()).collect();
+        let want_ids: std::collections::HashSet<String> =
+            ["docker:8d547f4f161d", "docker:112233445566"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names, want_names);
+        assert_eq!(ids, want_ids);
     }
 
     #[test]

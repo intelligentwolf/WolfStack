@@ -56,6 +56,9 @@ pub struct Target {
     pub init_pid: u32,
     /// Every PID currently in the target.
     pub pids: Vec<u32>,
+    /// Logical container name (e.g. Docker / Podman container name) when known,
+    /// stable across container recreates unlike the 12-char container ID.
+    pub container_name: Option<String>,
 }
 
 /// Host target key. Kept as a constant because resource ids built from
@@ -168,11 +171,27 @@ fn pve_hostname(vmid: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Docker container name from its config (`"Name":"/web"`). Only the
-/// default data-root is consulted; a relocated data-root just yields
-/// the short id, which is still a correct label.
+/// Docker's configured `data-root` from `/etc/docker/daemon.json`, if any.
+pub fn parse_docker_data_root(daemon_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(daemon_json).ok()?;
+    let p = v.get("data-root")?.as_str()?.trim();
+    if p.is_empty() { return None; }
+    let trimmed = p.trim_end_matches('/');
+    Some(if trimmed.is_empty() { "/".to_string() } else { trimmed.to_string() })
+}
+
+fn docker_data_root() -> String {
+    std::fs::read_to_string("/etc/docker/daemon.json")
+        .ok()
+        .and_then(|s| parse_docker_data_root(&s))
+        .unwrap_or_else(|| "/var/lib/docker".to_string())
+}
+
+/// Docker container name from its config (`"Name":"/web"`). Uses Docker's
+/// `data-root` from `/etc/docker/daemon.json` when configured, falling back to
+/// `/var/lib/docker`. If missing, yields the short id, which is still a valid label.
 fn docker_name(id12: &str) -> Option<String> {
-    let dir = std::fs::read_dir("/var/lib/docker/containers").ok()?;
+    let dir = std::fs::read_dir(format!("{}/containers", docker_data_root())).ok()?;
     for ent in dir.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
         if !name.starts_with(id12) { continue; }
@@ -185,24 +204,49 @@ fn docker_name(id12: &str) -> Option<String> {
     None
 }
 
+/// Podman container name from `/var/lib/containers/storage/overlay-containers/containers.json`.
+pub fn parse_podman_name(json: &str, id12: &str) -> Option<String> {
+    if id12.is_empty() { return None; }
+    let arr = serde_json::from_str::<serde_json::Value>(json).ok()?.as_array()?.clone();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else { continue };
+        if !id.starts_with(id12) { continue; }
+        if let Some(name) = item.get("names")
+            .and_then(|n| n.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim_start_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn podman_name(id12: &str) -> Option<String> {
+    let body = std::fs::read_to_string("/var/lib/containers/storage/overlay-containers/containers.json").ok()?;
+    parse_podman_name(&body, id12)
+}
+
 /// The environment a container was DEFINED with (image ENV + run/compose
 /// `-e`), as `VAR=value` records. A loader variable declared here is part of
 /// the image — the linuxserver.io desktop images, for one, ship
 /// `LD_PRELOAD=/usr/lib/selkies_joystick_interposer.so:…` — not an injection.
 ///
-/// * Docker: `Config.Env` of `/var/lib/docker/containers/<id>/config.v2.json`.
+/// * Docker: `Config.Env` of `<data-root>/containers/<id>/config.v2.json`.
 /// * Podman (rootful): `process.env` of the OCI spec podman reports as
 ///   `OCIConfigPath`, `/var/lib/containers/storage/overlay-containers/<id>/userdata/config.json`.
 ///
-/// Empty for LXC (no declared environment) and when the file isn't there
-/// (relocated data-root) — the processes are then judged on their own.
+/// Empty for LXC (no declared environment) and when the file isn't there —
+/// the processes are then judged on their own.
 pub fn declared_env(kind: TargetKind, id12: &str) -> Vec<String> {
     let (dir, file, pointer) = match kind {
-        TargetKind::Docker => ("/var/lib/docker/containers", "config.v2.json", "/Config/Env"),
-        TargetKind::Podman => ("/var/lib/containers/storage/overlay-containers", "userdata/config.json", "/process/env"),
+        TargetKind::Docker => (format!("{}/containers", docker_data_root()), "config.v2.json", "/Config/Env"),
+        TargetKind::Podman => ("/var/lib/containers/storage/overlay-containers".to_string(), "userdata/config.json", "/process/env"),
         _ => return Vec::new(),
     };
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     for ent in rd.flatten() {
         if !ent.file_name().to_string_lossy().starts_with(id12) { continue; }
         let Ok(body) = std::fs::read_to_string(ent.path().join(file)) else { return Vec::new() };
@@ -214,7 +258,15 @@ pub fn declared_env(kind: TargetKind, id12: &str) -> Vec<String> {
     Vec::new()
 }
 
-fn label_for(kind: TargetKind, id: &str) -> String {
+fn container_name_for(kind: TargetKind, id: &str) -> Option<String> {
+    match kind {
+        TargetKind::Docker => docker_name(id),
+        TargetKind::Podman => podman_name(id),
+        _ => None,
+    }
+}
+
+fn label_for(kind: TargetKind, id: &str, container_name: Option<&str>) -> String {
     match kind {
         TargetKind::Host => "host".into(),
         TargetKind::Lxc => format!("LXC {}", id),
@@ -222,11 +274,14 @@ fn label_for(kind: TargetKind, id: &str) -> String {
             Some(h) => format!("CT {} ({})", id, h),
             None => format!("CT {}", id),
         },
-        TargetKind::Docker => match docker_name(id) {
+        TargetKind::Docker => match container_name {
             Some(n) => format!("Docker {} ({})", n, id),
             None => format!("Docker {}", id),
         },
-        TargetKind::Podman => format!("Podman {}", id),
+        TargetKind::Podman => match container_name {
+            Some(n) => format!("Podman {} ({})", n, id),
+            None => format!("Podman {}", id),
+        },
         TargetKind::Cri => format!("CRI container {}", id),
     }
 }
@@ -256,7 +311,12 @@ pub fn all_pids() -> Vec<u32> {
 /// "no containers" and "could not look" differ use [`enumerate_checked`].
 pub fn enumerate() -> Vec<Target> {
     enumerate_checked().unwrap_or_else(|| vec![Target {
-        key: HOST_KEY.into(), label: "host".into(), kind: TargetKind::Host, init_pid: 1, pids: Vec::new(),
+        key: HOST_KEY.into(),
+        label: "host".into(),
+        kind: TargetKind::Host,
+        init_pid: 1,
+        pids: Vec::new(),
+        container_name: None,
     }])
 }
 
@@ -280,6 +340,7 @@ pub fn enumerate_checked() -> Option<Vec<Target>> {
         kind: TargetKind::Host,
         init_pid: 1,
         pids: Vec::new(),
+        container_name: None,
     }];
     let mut containers = Vec::new();
     for ((kind, id), mut pids) in groups {
@@ -301,12 +362,15 @@ pub fn enumerate_checked() -> Option<Vec<Target>> {
             host_pids.extend(pids);
             continue;
         }
+        let container_name = container_name_for(kind, &id);
+        let label = label_for(kind, &id, container_name.as_deref());
         containers.push(Target {
             key: key_for(kind, &id),
-            label: label_for(kind, &id),
+            label,
             kind,
             init_pid: init,
             pids,
+            container_name,
         });
     }
     host_pids.sort_unstable();
@@ -387,5 +451,22 @@ mod tests {
         let t = enumerate();
         assert_eq!(t[0].key, HOST_KEY);
         assert_eq!(t[0].init_pid, 1);
+    }
+
+    #[test]
+    fn relocated_docker_data_root_and_podman_names_parse() {
+        assert_eq!(parse_docker_data_root(r#"{"data-root": "/mnt/fast/docker/"}"#).as_deref(), Some("/mnt/fast/docker"));
+        assert_eq!(parse_docker_data_root(r#"{"storage-driver": "overlay2"}"#), None);
+        assert_eq!(parse_docker_data_root(r#"{"data-root": "  "}"#), None);
+        assert_eq!(parse_docker_data_root("not json"), None);
+
+        let podman = r#"[
+            {"id": "8d547f4f161daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "names": ["ollama"]},
+            {"id": "111111111111bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "names": []}
+        ]"#;
+        assert_eq!(parse_podman_name(podman, "8d547f4f161d").as_deref(), Some("ollama"));
+        assert_eq!(parse_podman_name(podman, "111111111111"), None);
+        assert_eq!(parse_podman_name(podman, "ffffffffffff"), None);
+        assert_eq!(parse_podman_name("invalid", "8d547f4f161d"), None);
     }
 }

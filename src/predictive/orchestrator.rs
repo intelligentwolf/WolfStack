@@ -529,6 +529,9 @@ pub async fn tick(
             disk_fill::MOUNT_RETIRABLE,
             mounted.as_ref(), &covered, &proposals_snap, &ctx.node_id,
         ));
+        v.extend(intrusion::vanished_container_scopes(
+            &presence, &covered, &proposals_snap, &ctx.node_id,
+        ).await);
         v.retain(|key| !emitted.contains(key));
         v
     };
