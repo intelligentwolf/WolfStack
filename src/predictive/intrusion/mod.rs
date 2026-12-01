@@ -43,10 +43,10 @@ pub mod sshkeys;
 pub mod sysfiles;
 pub mod targets;
 
-use crate::predictive::proposal::{Evidence, Proposal, ProposalScope, ProposalStatus, ProposalStore, RemediationPlan, Severity};
+use crate::predictive::proposal::{ApprovalOutcome, Evidence, Proposal, ProposalScope, ProposalStatus, ProposalStore, RemediationPlan, Severity};
 use crate::predictive::{AckStore, Context};
 use rootfs::RootFs;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use targets::{Target, TargetKind};
 
@@ -122,6 +122,7 @@ struct SshRaw {
     key: String,
     label: String,
     kind: TargetKind,
+    container_name: Option<String>,
     entries: Vec<sshkeys::KeyEntry>,
 }
 
@@ -133,6 +134,9 @@ pub struct IntrusionFacts {
     pub covered_targets: Vec<(&'static str, String)>,
     /// (finding type, resource id) evaluated individually (npm installs).
     pub covered_exact: Vec<(&'static str, String)>,
+    /// `target_key -> (kind, container_name)` for named Docker / Podman targets,
+    /// so suppressions follow a container across recreates (ID rotation).
+    pub container_names: HashMap<String, (TargetKind, String)>,
     ssh_raw: Vec<SshRaw>,
 }
 
@@ -333,6 +337,11 @@ fn scan_target(
     let t = s.t;
     let root = &s.root;
     let is_host = t.kind == TargetKind::Host;
+    if let Some(ref cname) = t.container_name
+        && matches!(t.kind, TargetKind::Docker | TargetKind::Podman)
+    {
+        facts.container_names.insert(t.key.clone(), (t.kind, cname.clone()));
+    }
     let root_path = if is_host { "/".to_string() } else { format!("/proc/{}/root", t.init_pid) };
 
     // ── gather ──
@@ -405,8 +414,14 @@ fn scan_target(
     let image_provided = |p: &str| upper_visible && root.upperdir.as_deref().is_some_and(|u| {
         root.lstat(p).is_some() && host_root.lstat(&format!("{}{}", u, p)).is_none()
     });
+    // Host-injected read-only bind mounts (e.g. NVIDIA Container Toolkit
+    // driver tools): runc creates a 0-byte mountpoint stub in the container's
+    // upperdir, so `image_provided` cannot clear them, and the container's
+    // package DB does not own them. Host-side scanning still checks the
+    // host copy against the host's own package DB.
+    let host_ro_mounted = |p: &str| !is_host && root.is_host_ro_mount(p, host_root.mount_devs());
     let owned = |p: &str| {
-        if image_provided(p) { return Some(true); }
+        if image_provided(p) || host_ro_mounted(p) { return Some(true); }
         ownership.as_ref().map(|(_, set)| set.contains(p))
     };
 
@@ -677,7 +692,13 @@ fn scan_target(
     // covered) — see sshkeys::collect.
     if root.lstat("etc/passwd").is_some()
         && let Some(entries) = sshkeys::collect(root, is_host) {
-        facts.ssh_raw.push(SshRaw { key: t.key.clone(), label: t.label.clone(), kind: t.kind, entries });
+        facts.ssh_raw.push(SshRaw {
+            key: t.key.clone(),
+            label: t.label.clone(),
+            kind: t.kind,
+            container_name: t.container_name.clone(),
+            entries,
+        });
     }
 
     // ── dev servers ──
@@ -764,26 +785,52 @@ fn scan_target(
     }
 }
 
+struct DismissedSshKey {
+    target_key: String,
+    title: String,
+    key_id: String,
+}
+
 /// Apply the SSH key baseline (needs the proposal store, for which keys
 /// the operator has trusted by dismissing their cards). Runs after the
 /// orchestrator has taken its store snapshot.
 pub async fn finalize_ssh(mut facts: IntrusionFacts, proposals: &ProposalStore) -> IntrusionFacts {
     if !facts.scanned { return facts; }
     let raw = std::mem::take(&mut facts.ssh_raw);
-    // Dismissed new-key cards → trusted baseline keys, per target.
-    let trusted: Vec<(String, String)> = proposals.proposals.iter()
+    for r in &raw {
+        if let Some(ref cname) = r.container_name
+            && matches!(r.kind, TargetKind::Docker | TargetKind::Podman)
+        {
+            facts.container_names.entry(r.key.clone()).or_insert_with(|| (r.kind, cname.clone()));
+        }
+    }
+    // Dismissed new-key cards → trusted baseline keys, per target (and across
+    // Docker/Podman recreates sharing the same container name).
+    let trusted: Vec<DismissedSshKey> = proposals.proposals.iter()
         .filter(|p| p.finding_type == FT_SSH_KEY && matches!(p.status, ProposalStatus::Dismissed { .. }))
         .filter_map(|p| {
             let (tk, item) = parse_resource(p.scope.resource_id.as_deref()?)?;
             let rest = item.strip_prefix("key|")?;
-            Some((tk.to_string(), rest.to_string()))
+            Some(DismissedSshKey {
+                target_key: tk.to_string(),
+                title: p.title.clone(),
+                key_id: rest.to_string(),
+            })
         })
         .collect();
     let built = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         let mut covered = Vec::new();
         for r in raw {
-            let tr: BTreeSet<String> = trusted.iter().filter(|(k, _)| *k == r.key).map(|(_, v)| v.clone()).collect();
+            let tr: BTreeSet<String> = trusted.iter()
+                .filter(|d| {
+                    d.target_key == r.key
+                        || r.container_name.as_deref().is_some_and(|cname| {
+                            title_matches_named_container(&d.title, r.kind, cname, &d.target_key)
+                        })
+                })
+                .map(|d| d.key_id.clone())
+                .collect();
             let prefix = exec_prefix(r.kind, &r.key);
             for e in sshkeys::reconcile(&r.key, &r.entries, &tr) {
                 let known = sshkeys::known_bad_label(&e);
@@ -904,8 +951,68 @@ pub fn print_report(facts: &IntrusionFacts) -> bool {
 
 // ─── Proposals ─────────────────────────────────────────────────────
 
-fn suppressed(ft: &str, scope: &ProposalScope, acks: &AckStore, proposals: &ProposalStore) -> bool {
-    acks.suppresses(ft, scope) || proposals.is_suppressed(ft, scope)
+/// Does a proposal title from an earlier container ID belong to the same
+/// named Docker / Podman container? Allows suppressions and trusted SSH keys
+/// to follow a service across `docker rm && docker run` / image updates
+/// without hiding findings on any differently named container.
+pub fn title_matches_named_container(title: &str, kind: TargetKind, cname: &str, old_target_key: &str) -> bool {
+    let Some((prefix, old_id)) = old_target_key.split_once(':') else { return false };
+    if old_id.is_empty() { return false; }
+    let old_label = match (kind, prefix) {
+        (TargetKind::Docker, "docker") => format!("Docker {} ({})", cname, old_id),
+        (TargetKind::Podman, "podman") => format!("Podman {} ({})", cname, old_id),
+        _ => return false,
+    };
+    title.ends_with(&format!("({})", old_label)) || title.ends_with(&old_label)
+}
+
+fn is_proposal_actively_suppressed(p: &Proposal, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match &p.status {
+        ProposalStatus::Snoozed { until } => *until > now,
+        ProposalStatus::Dismissed { .. } => true,
+        ProposalStatus::Approved { applied_at, outcome: ApprovalOutcome::Applied } => {
+            *applied_at + chrono::Duration::hours(ProposalStore::APPLIED_GRACE_HOURS) > now
+        }
+        _ => false,
+    }
+}
+
+fn suppressed(
+    target_key: &str,
+    item: &str,
+    container_names: &HashMap<String, (TargetKind, String)>,
+    ft: &str,
+    scope: &ProposalScope,
+    acks: &AckStore,
+    proposals: &ProposalStore,
+) -> bool {
+    if acks.suppresses(ft, scope) || proposals.is_suppressed(ft, scope) {
+        return true;
+    }
+    let Some((kind, cname)) = container_names.get(target_key) else {
+        return false;
+    };
+    let kind_prefix = match kind {
+        TargetKind::Docker => "docker",
+        TargetKind::Podman => "podman",
+        _ => return false,
+    };
+    let named_scope = ProposalScope {
+        node_id: scope.node_id.clone(),
+        resource_id: Some(resource_id(&format!("{}:{}", kind_prefix, cname), item)),
+    };
+    if acks.suppresses(ft, &named_scope) {
+        return true;
+    }
+    let now = chrono::Utc::now();
+    proposals.proposals.iter().any(|p| {
+        p.finding_type == ft
+            && p.scope.node_id == scope.node_id
+            && is_proposal_actively_suppressed(p, now)
+            && parse_resource(p.scope.resource_id.as_deref().unwrap_or("")).is_some_and(|(tk, pi)| {
+                pi == item && title_matches_named_container(&p.title, *kind, cname, tk)
+            })
+    })
 }
 
 pub fn analyze(ctx: &Context, facts: &IntrusionFacts, acks: &AckStore, proposals: &ProposalStore) -> Vec<Proposal> {
@@ -914,7 +1021,7 @@ pub fn analyze(ctx: &Context, facts: &IntrusionFacts, acks: &AckStore, proposals
     facts.items.iter().filter_map(|i| {
         let scope = ProposalScope { node_id: ctx.node_id.clone(), resource_id: Some(resource_id(&i.target_key, &i.item)) };
         if !seen.insert((i.ft.to_string(), resource_id(&i.target_key, &i.item))) { return None; }
-        if suppressed(i.ft, &scope, acks, proposals) { return None; }
+        if suppressed(&i.target_key, &i.item, &facts.container_names, i.ft, &scope, acks, proposals) { return None; }
         Some(Proposal::new_rule(i.ft, i.severity, i.title.clone(), i.why.clone(), i.evidence.clone(),
             RemediationPlan::Manual { instructions: i.instructions.clone(), commands: i.commands.clone() },
             scope))
@@ -941,6 +1048,122 @@ pub fn covered_scopes(ctx: &Context, facts: &IntrusionFacts, proposals: &Proposa
         if hit { out.push((p.finding_type.clone(), p.scope.clone())); }
     }
     out
+}
+
+/// Container existence across all runtimes supported by the intrusion
+/// scanner. `None` means the runtime's listing failed or was not run, never
+/// "no containers exist".
+#[derive(Debug, Default, Clone)]
+pub struct IntrusionContainerPresence {
+    pub docker_ids: Option<HashSet<String>>,
+    pub pve_vmids: Option<HashSet<String>>,
+    pub native_lxc: Option<HashSet<String>>,
+    pub podman_ids: Option<HashSet<String>>,
+    pub cri_ids: Option<HashSet<String>>,
+}
+
+/// Pure core of [`vanished_container_scopes`]: returns every pending
+/// intrusion finding on `node_id` whose container target no longer appears in
+/// its runtime's completed existence listing.
+pub fn gone_container_scopes(
+    presence: &IntrusionContainerPresence,
+    covered: &[(String, ProposalScope)],
+    store: &ProposalStore,
+    node_id: &str,
+) -> Vec<(String, ProposalScope)> {
+    store.proposals.iter()
+        .filter(|p| matches!(p.status, ProposalStatus::Pending))
+        .filter(|p| p.scope.node_id == node_id)
+        .filter(|p| ALL_TYPES.contains(&p.finding_type.as_str()))
+        .filter(|p| p.finding_type != FT_QUARANTINED && p.finding_type != FT_SCAN_STALLED)
+        .filter(|p| !covered.iter().any(|(ft, sc)| ft == &p.finding_type && sc == &p.scope))
+        .filter_map(|p| {
+            let rid = p.scope.resource_id.as_deref()?;
+            let (tk, _) = parse_resource(rid)?;
+            if tk == targets::HOST_KEY {
+                return None;
+            }
+            let live = if tk.starts_with("docker:") {
+                presence.docker_ids.as_ref()
+            } else if tk.starts_with("pve:") {
+                presence.pve_vmids.as_ref()
+            } else if tk.starts_with("lxc:") {
+                presence.native_lxc.as_ref()
+            } else if tk.starts_with("podman:") {
+                presence.podman_ids.as_ref()
+            } else if tk.starts_with("cri:") {
+                presence.cri_ids.as_ref()
+            } else {
+                None
+            };
+            live.filter(|set| !set.contains(tk))
+                .map(|_| (p.finding_type.clone(), p.scope.clone()))
+        })
+        .collect()
+}
+
+fn parse_short_ids(out: &str, prefix: &str) -> HashSet<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|id| {
+            let short: String = id.chars().take(12).collect();
+            format!("{}{}", prefix, short)
+        })
+        .collect()
+}
+
+/// Pending intrusion proposals whose container no longer exists on this node
+/// (destroyed or recreated under a new ID). Queries `podman` / `crictl` only
+/// when pending proposals for them exist; Docker and LXC reuse the base
+/// [`crate::predictive::container_disk::ContainerPresence`] snapshot.
+pub async fn vanished_container_scopes(
+    base: &crate::predictive::container_disk::ContainerPresence,
+    covered: &[(String, ProposalScope)],
+    store: &ProposalStore,
+    node_id: &str,
+) -> Vec<(String, ProposalScope)> {
+    let mut need_podman = false;
+    let mut need_cri = false;
+    for p in &store.proposals {
+        if !matches!(p.status, ProposalStatus::Pending) || p.scope.node_id != node_id {
+            continue;
+        }
+        if !ALL_TYPES.contains(&p.finding_type.as_str()) { continue; }
+        let Some(rid) = p.scope.resource_id.as_deref() else { continue };
+        let Some((tk, _)) = parse_resource(rid) else { continue };
+        if tk.starts_with("podman:") { need_podman = true; }
+        else if tk.starts_with("cri:") { need_cri = true; }
+    }
+    let (podman_ids, cri_ids) = if need_podman || need_cri {
+        tokio::task::spawn_blocking(move || {
+            let p = if need_podman {
+                crate::predictive::capped_exec::run_ok(
+                    "podman", &["ps", "-a", "-q", "--no-trunc"], Duration::from_secs(10),
+                ).map(|o| parse_short_ids(&o, "podman:"))
+            } else {
+                None
+            };
+            let c = if need_cri {
+                crate::predictive::capped_exec::run_ok(
+                    "crictl", &["ps", "-a", "-q", "--no-trunc"], Duration::from_secs(10),
+                ).map(|o| parse_short_ids(&o, "cri:"))
+            } else {
+                None
+            };
+            (p, c)
+        }).await.unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let presence = IntrusionContainerPresence {
+        docker_ids: base.docker_ids.clone(),
+        pve_vmids: base.pve_vmids.clone(),
+        native_lxc: base.native_lxc.clone(),
+        podman_ids,
+        cri_ids,
+    };
+    gone_container_scopes(&presence, covered, store, node_id)
 }
 
 #[cfg(test)]
@@ -982,5 +1205,123 @@ mod tests {
         assert!(quarantine_kill_spec(FT_NPM).is_some());
         assert!(quarantine_kill_spec(FT_DEV_SERVER).is_none());
         assert!(quarantine_kill_spec(FT_QUARANTINED).is_none());
+    }
+
+    #[test]
+    fn dismissed_finding_follows_recreated_named_container_when_item_matches() {
+        let mut store = ProposalStore::default();
+        let old_scope = ProposalScope {
+            node_id: "node-1".into(),
+            resource_id: Some(resource_id("docker:8d547f4f161d", "file|/usr/bin/custom|deadbeef1234")),
+        };
+        let old = Proposal::new_rule(
+            FT_UNPACKAGED,
+            Severity::Critical,
+            "Unpackaged system file /usr/bin/custom (Docker ollama (8d547f4f161d))",
+            "why",
+            Vec::new(),
+            RemediationPlan::Manual { instructions: "x".into(), commands: Vec::new() },
+            old_scope,
+        );
+        let old_id = store.upsert(old);
+        store.dismiss(&old_id, "intentional tool").unwrap();
+
+        let mut names = HashMap::new();
+        names.insert("docker:9f1122334455".to_string(), (TargetKind::Docker, "ollama".to_string()));
+        names.insert("docker:aaaaaaaaaaaa".to_string(), (TargetKind::Docker, "ollama-2".to_string()));
+
+        let same_ctx = Context::for_node("node-1");
+        let facts = IntrusionFacts {
+            scanned: true,
+            container_names: names,
+            items: vec![
+                // Same named container + same item (hash): MUST stay suppressed.
+                Item {
+                    ft: FT_UNPACKAGED,
+                    target_key: "docker:9f1122334455".into(),
+                    item: "file|/usr/bin/custom|deadbeef1234".into(),
+                    severity: Severity::Critical,
+                    title: "Unpackaged system file /usr/bin/custom (Docker ollama (9f1122334455))".into(),
+                    why: "why".into(),
+                    evidence: Vec::new(),
+                    instructions: "x".into(),
+                    commands: Vec::new(),
+                },
+                // Same named container + CHANGED hash: MUST re-fire.
+                Item {
+                    ft: FT_UNPACKAGED,
+                    target_key: "docker:9f1122334455".into(),
+                    item: "file|/usr/bin/custom|cafebabe9999".into(),
+                    severity: Severity::Critical,
+                    title: "Unpackaged system file /usr/bin/custom (Docker ollama (9f1122334455))".into(),
+                    why: "why".into(),
+                    evidence: Vec::new(),
+                    instructions: "x".into(),
+                    commands: Vec::new(),
+                },
+                // Different container name + same item: MUST fire.
+                Item {
+                    ft: FT_UNPACKAGED,
+                    target_key: "docker:aaaaaaaaaaaa".into(),
+                    item: "file|/usr/bin/custom|deadbeef1234".into(),
+                    severity: Severity::Critical,
+                    title: "Unpackaged system file /usr/bin/custom (Docker ollama-2 (aaaaaaaaaaaa))".into(),
+                    why: "why".into(),
+                    evidence: Vec::new(),
+                    instructions: "x".into(),
+                    commands: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let out = analyze(&same_ctx, &facts, &AckStore::default(), &store);
+        assert_eq!(out.len(), 2);
+        let rids: Vec<&str> = out.iter().filter_map(|p| p.scope.resource_id.as_deref()).collect();
+        assert!(!rids.contains(&"intrusion:docker:9f1122334455|file|/usr/bin/custom|deadbeef1234"));
+        assert!(rids.contains(&"intrusion:docker:9f1122334455|file|/usr/bin/custom|cafebabe9999"));
+        assert!(rids.contains(&"intrusion:docker:aaaaaaaaaaaa|file|/usr/bin/custom|deadbeef1234"));
+    }
+
+    #[test]
+    fn gone_container_scopes_retires_destroyed_containers_and_keeps_stopped_or_unknown() {
+        let mut store = ProposalStore::default();
+        let make = |ft: &str, tk: &str, item: &str| Proposal::new_rule(
+            ft, Severity::Critical, "t", "w", Vec::new(),
+            RemediationPlan::Manual { instructions: "x".into(), commands: Vec::new() },
+            ProposalScope { node_id: "n".into(), resource_id: Some(resource_id(tk, item)) },
+        );
+        store.upsert(make(FT_UNPACKAGED, "docker:8d547f4f161d", "file|/usr/bin/nvidia-smi|abc"));
+        store.upsert(make(FT_UNPACKAGED, "docker:112233445566", "file|/usr/bin/foo|def"));
+        store.upsert(make(FT_UNPACKAGED, "host", "file|/usr/bin/hostfile|ghi"));
+        store.upsert(make(FT_QUARANTINED, "docker:8d547f4f161d", "quarantine"));
+        store.upsert(make(FT_MINER, "pve:107", "miner|xmrig"));
+        store.upsert(make(FT_MINER, "lxc:web", "miner|xmrig"));
+        store.upsert(make(FT_MINER, "podman:deadbeef0001", "miner|xmrig"));
+        store.upsert(make(FT_MINER, "cri:cafebabe0002", "miner|xmrig"));
+
+        // Docker/PVE/LXC/Podman/CRI all report empty or exclude the destroyed IDs,
+        // except docker:112233445566 (stopped container still present).
+        let presence = IntrusionContainerPresence {
+            docker_ids: Some(["docker:112233445566".to_string()].into_iter().collect()),
+            pve_vmids: Some(HashSet::new()),
+            native_lxc: Some(HashSet::new()),
+            podman_ids: Some(HashSet::new()),
+            cri_ids: Some(HashSet::new()),
+        };
+        let gone = gone_container_scopes(&presence, &[], &store, "n");
+        let rids: HashSet<&str> = gone.iter().filter_map(|(_, s)| s.resource_id.as_deref()).collect();
+        assert!(rids.contains("intrusion:docker:8d547f4f161d|file|/usr/bin/nvidia-smi|abc"));
+        assert!(rids.contains("intrusion:pve:107|miner|xmrig"));
+        assert!(rids.contains("intrusion:lxc:web|miner|xmrig"));
+        assert!(rids.contains("intrusion:podman:deadbeef0001|miner|xmrig"));
+        assert!(rids.contains("intrusion:cri:cafebabe0002|miner|xmrig"));
+        assert!(!rids.contains("intrusion:docker:112233445566|file|/usr/bin/foo|def"));
+        assert!(!rids.contains("intrusion:host|file|/usr/bin/hostfile|ghi"));
+        assert!(!rids.contains("intrusion:docker:8d547f4f161d|quarantine"));
+
+        // Failed listings (`None`) must retire nothing for that runtime.
+        let none_presence = IntrusionContainerPresence::default();
+        assert!(gone_container_scopes(&none_presence, &[], &store, "n").is_empty());
     }
 }

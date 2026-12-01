@@ -86,6 +86,27 @@ pub struct RootFs {
     /// is an overlay (Docker / Podman / CRI). None for the host and for
     /// LXC on dir / ZFS / LVM roots.
     pub upperdir: Option<String>,
+    /// Parsed `/proc/<pid>/mountinfo` entries for this target.
+    mounts: Vec<MountEntry>,
+    /// `major:minor` devices of non-blocking mounts present in this target.
+    nonblocking_devs: HashSet<String>,
+}
+
+/// One parsed line of `/proc/<pid>/mountinfo` (proc(5)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub id: u64,
+    pub parent: u64,
+    /// `major:minor` device number (field 3).
+    pub dev: String,
+    /// Mount root within the filesystem (field 4, unescaped, normalised `/` or `/a/b`).
+    pub fs_root: String,
+    /// Mount point inside the target (field 5, unescaped, normalised `/` or `/a/b`).
+    pub mountpoint: String,
+    /// Per-mount VFS read-only flag (`ro` in field 6 — NOT superblock field `sep + 3`).
+    pub read_only: bool,
+    /// Filesystem type (field `sep + 1`).
+    pub fstype: String,
 }
 
 /// Filesystem types a scan must never enter: a `stat` or `readdir` on
@@ -143,6 +164,76 @@ pub fn parse_mounts(mountinfo: &str) -> (HashSet<String>, Vec<String>) {
     safe.sort_by_key(|m| std::cmp::Reverse(m.len()));
     safe.dedup();
     (blocking, safe)
+}
+
+fn norm_abs_path(s: &str) -> String {
+    let t = s.trim_matches('/');
+    if t.is_empty() { "/".to_string() } else { format!("/{}", t) }
+}
+
+fn abs_covers(prefix: &str, path: &str) -> bool {
+    prefix == "/" || path == prefix || path.starts_with(&format!("{}/", prefix))
+}
+
+/// Parse `/proc/<pid>/mountinfo` lines into structured [`MountEntry`] items.
+pub fn parse_mount_entries(mountinfo: &str) -> Vec<MountEntry> {
+    let mut out = Vec::new();
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 7 { continue; }
+        let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
+        if sep < 6 { continue; }
+        let Some(fstype) = fields.get(sep + 1) else { continue };
+        let Ok(id) = fields[0].parse::<u64>() else { continue };
+        let Ok(parent) = fields[1].parse::<u64>() else { continue };
+        let dev = fields[2].to_string();
+        let fs_root = norm_abs_path(&unescape_mount_path(fields[3]));
+        let mountpoint = norm_abs_path(&unescape_mount_path(fields[4]));
+        let read_only = fields[5].split(',').any(|o| o == "ro");
+        out.push(MountEntry {
+            id,
+            parent,
+            dev,
+            fs_root,
+            mountpoint,
+            read_only,
+            fstype: (*fstype).to_string(),
+        });
+    }
+    out
+}
+
+/// True when `path` inside a container sits on a read-only (`ro` VFS option)
+/// bind mount backed by a non-blocking filesystem on the host, with no
+/// writable mount in the container exposing that same filesystem subtree.
+pub fn host_ro_mounted_in(mounts: &[MountEntry], host_devs: &HashSet<String>, path: &str) -> bool {
+    let p = norm_abs_path(path);
+    if p == "/" { return false; }
+    let matching: Vec<&MountEntry> = mounts.iter()
+        .filter(|m| abs_covers(&m.mountpoint, &p))
+        .collect();
+    let Some(max_len) = matching.iter().map(|m| m.mountpoint.len()).max() else {
+        return false;
+    };
+    let same_mp: Vec<&MountEntry> = matching.into_iter()
+        .filter(|m| m.mountpoint.len() == max_len)
+        .collect();
+    let Some(m) = same_mp.iter().rev()
+        .find(|m| !same_mp.iter().any(|o| o.id != m.id && o.parent == m.id))
+        .or_else(|| same_mp.last())
+        .copied() else { return false };
+    if m.mountpoint == "/" || !m.read_only || fstype_can_block(&m.fstype) || !host_devs.contains(&m.dev) {
+        return false;
+    }
+    let rel_in_mount = if p == m.mountpoint { "" } else { &p[m.mountpoint.len() + 1..] };
+    let fs_path = if rel_in_mount.is_empty() {
+        m.fs_root.clone()
+    } else if m.fs_root == "/" {
+        format!("/{}", rel_in_mount)
+    } else {
+        format!("{}/{}", m.fs_root, rel_in_mount)
+    };
+    !mounts.iter().any(|w| !w.read_only && w.dev == m.dev && abs_covers(&w.fs_root, &fs_path))
 }
 
 /// The writable layer of an overlay-rooted container: the `upperdir=`
@@ -278,7 +369,22 @@ impl RootFs {
         let mountinfo = std::fs::read_to_string(format!("/proc/{}/mountinfo", pid)).unwrap_or_default();
         let upperdir = if pid == 1 { None } else { parse_overlay_upperdir(&mountinfo) };
         let (blocking_mounts, safe_mounts) = parse_mounts(&mountinfo);
-        Some(RootFs { dir, blocking_mounts, safe_mounts, upperdir })
+        let mounts = parse_mount_entries(&mountinfo);
+        let nonblocking_devs = mounts.iter()
+            .filter(|m| !fstype_can_block(&m.fstype))
+            .map(|m| m.dev.clone())
+            .collect();
+        Some(RootFs { dir, blocking_mounts, safe_mounts, upperdir, mounts, nonblocking_devs })
+    }
+
+    /// `major:minor` device numbers of every non-blocking mount in this target.
+    pub fn mount_devs(&self) -> &HashSet<String> {
+        &self.nonblocking_devs
+    }
+
+    /// True when `path` is backed by a read-only host bind mount (see [`host_ro_mounted_in`]).
+    pub fn is_host_ro_mount(&self, path: &str, host_devs: &HashSet<String>) -> bool {
+        host_ro_mounted_in(&self.mounts, host_devs, path)
     }
 
     /// True when `path` is (or is inside) a mount that can block.
@@ -535,5 +641,68 @@ mod tests {
         let root = RootFs::for_pid(std::process::id()).expect("open own root");
         let ents = root.list_dir("/etc");
         assert!(ents.iter().any(|e| e.name == "passwd" && e.meta.is_file()));
+    }
+
+    #[test]
+    fn nvidia_toolkit_ro_host_bind_mounts_are_recognised() {
+        // Exact mountinfo lines reported by JJ (2026-12-01) from an NVIDIA Container
+        // Toolkit GPU container on Proxmox, over an overlay container root.
+        let mi = "\
+1600 1400 0:120 / / rw,relatime - overlay overlay rw,lowerdir=/a,upperdir=/b,workdir=/c
+1633 1623 252:1 /usr/bin/nvidia-cuda-mps-control /usr/bin/nvidia-cuda-mps-control ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+1634 1623 252:1 /usr/bin/nvidia-debugdump /usr/bin/nvidia-debugdump ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+1635 1623 252:1 /usr/bin/nvidia-persistenced /usr/bin/nvidia-persistenced ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+1636 1623 252:1 /usr/bin/nvidia-smi /usr/bin/nvidia-smi ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+1637 1623 252:1 /usr/bin/nvidia-xconfig /usr/bin/nvidia-xconfig ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+1638 1623 252:1 /usr/sbin/nvidia-cuda-mps-server /usr/sbin/nvidia-cuda-mps-server ro,nosuid,nodev,relatime - ext4 /dev/mapper/pve-root rw,errors=remount-ro
+";
+        let mounts = parse_mount_entries(mi);
+        let host_devs: HashSet<String> = ["252:1".to_string()].into_iter().collect();
+        for p in [
+            "/usr/bin/nvidia-cuda-mps-control",
+            "/usr/bin/nvidia-debugdump",
+            "/usr/bin/nvidia-persistenced",
+            "/usr/bin/nvidia-smi",
+            "/usr/bin/nvidia-xconfig",
+            "/usr/sbin/nvidia-cuda-mps-server",
+        ] {
+            assert!(host_ro_mounted_in(&mounts, &host_devs, p), "{} must be recognised", p);
+        }
+        assert!(!host_ro_mounted_in(&mounts, &host_devs, "/usr/bin/planted"));
+    }
+
+    #[test]
+    fn ro_host_dir_bind_and_bypass_defences() {
+        let host_devs: HashSet<String> = ["252:1".to_string()].into_iter().collect();
+        let mi = "\
+100 90 0:120 / / rw,relatime - overlay overlay rw,lowerdir=/a,upperdir=/b,workdir=/c
+101 100 252:1 /opt/nvidia/bin /usr/local/nvidia/bin ro,relatime - ext4 /dev/mapper/pve-root rw
+102 100 252:1 /srv/writable /srv/writable rw,relatime - ext4 /dev/mapper/pve-root rw
+103 100 0:200 / /tmp/ct-tmpfs ro,relatime - tmpfs tmpfs rw
+104 100 252:1 /srv/writable/sub/tool /usr/bin/rebound-rw ro,relatime - ext4 /dev/mapper/pve-root rw
+105 100 252:1 /usr/bin/stacked /usr/bin/stacked ro,relatime - ext4 /dev/mapper/pve-root rw
+106 105 0:201 / /usr/bin/stacked rw,relatime - tmpfs tmpfs rw
+";
+        let mounts = parse_mount_entries(mi);
+        // Directory bind mount protects files inside it.
+        assert!(host_ro_mounted_in(&mounts, &host_devs, "/usr/local/nvidia/bin/nvidia-smi"));
+        // Writable bind mount is NOT read-only.
+        assert!(!host_ro_mounted_in(&mounts, &host_devs, "/srv/writable/evil"));
+        // In-container tmpfs remounted ro has dev absent from host_devs.
+        assert!(!host_ro_mounted_in(&mounts, &host_devs, "/tmp/ct-tmpfs/evil"));
+        // File from a writable bind mount re-bound ro on the same dev is NOT safe.
+        assert!(!host_ro_mounted_in(&mounts, &host_devs, "/usr/bin/rebound-rw"));
+        // Writable overmount stacked on top of ro mount wins.
+        assert!(!host_ro_mounted_in(&mounts, &host_devs, "/usr/bin/stacked"));
+
+        // LXC container: rootfs on 252:1 is rw, host /usr/bin/nvidia-smi bind is ro.
+        let lxc_mi = "\
+200 1 252:1 /var/lib/lxc/107/rootfs / rw,relatime - ext4 /dev/mapper/pve-root rw
+201 200 252:1 /usr/bin/nvidia-smi /usr/bin/nvidia-smi ro,relatime - ext4 /dev/mapper/pve-root rw
+202 200 252:1 /var/lib/lxc/107/rootfs/tmp/evil /usr/bin/evil ro,relatime - ext4 /dev/mapper/pve-root rw
+";
+        let lxc_mounts = parse_mount_entries(lxc_mi);
+        assert!(host_ro_mounted_in(&lxc_mounts, &host_devs, "/usr/bin/nvidia-smi"));
+        assert!(!host_ro_mounted_in(&lxc_mounts, &host_devs, "/usr/bin/evil"));
     }
 }

@@ -379,7 +379,7 @@ impl ProposalStore {
     /// index refresh throttle (default ~6h) so the condition can actually
     /// be re-verified before we nag again. See `upsert` for the storm this
     /// prevents.
-    const APPLIED_GRACE_HOURS: i64 = 12;
+    pub(crate) const APPLIED_GRACE_HOURS: i64 = 12;
 
     pub fn upsert(&mut self, incoming: Proposal) -> String {
         let key = incoming.dedup_key();
