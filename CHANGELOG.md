@@ -8,6 +8,9 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.50.3: GPU container bind mounts no longer raise unpackaged-file alerts, and removed or recreated containers clear cleanly** _(2026-12-01 — [`5517c8dc`](https://github.com/intelligentwolf/WolfStack/commit/5517c8dc1ed148fee46f4a09cd9928c7a9713f13))_
+- **v25.50.2: certificates reload into WolfProxy without a restart, and a full disk can no longer wipe backup exclusions or replicated certs** _(2026-11-30 — [`a532f913`](https://github.com/intelligentwolf/WolfStack/commit/a532f913c8f575485abe0ed012c608cfc9d9873b))_
+- **v25.50.1: pct exec no longer raises a false "process running from memory" alert** _(2026-11-25 — [`da6b78c8`](https://github.com/intelligentwolf/WolfStack/commit/da6b78c8452eddd469c1aa3845ec9f9c0929209d))_
 - **v25.50.0: alerts can go through an Apprise server to 100+ services** _(2026-11-25 — [`218e330c`](https://github.com/intelligentwolf/WolfStack/commit/218e330c2db57b1b118edd251742f0b7cb0ae2f5))_
 - **v25.49.2: a release swap no longer looks like a tampered npm package** _(2026-11-25 — [`9a39b75d`](https://github.com/intelligentwolf/WolfStack/commit/9a39b75dad2269f747045008da28a5c45bd83da8))_
 - **v25.49.1: the disk banner only shouts about disks that have actually failed** _(2026-11-23 — [`57cde688`](https://github.com/intelligentwolf/WolfStack/commit/57cde688f09b17d8f483abf0773f06bdf9c78eed))_
