@@ -157,6 +157,7 @@ pub struct AiConfig {
     pub smtp_from: String,
     #[serde(default)]
     pub smtp_tls: String,         // "none", "starttls", or "tls"
+    #[serde(default = "default_check_interval_minutes")]
     pub check_interval_minutes: u32,
     #[serde(default = "default_scan_schedule")]
     pub scan_schedule: String,    // "off", "hourly", "6h", "12h", "daily"
@@ -186,6 +187,8 @@ pub struct AiConfig {
     #[serde(default)]
     pub agent_tool_call_limit_enabled: bool,
 }
+
+fn default_check_interval_minutes() -> u32 { 60 }
 
 fn default_agent_max_tool_calls() -> u32 { 6 }
 
@@ -4937,5 +4940,21 @@ mod tool_calling_tests {
             let r = execute_action_command(cmd);
             assert!(r.is_ok(), "`{}` should run, got {:?}", cmd, r);
         }
+    }
+
+    #[test]
+    fn check_interval_zero_off_round_trips_through_parse_and_masked() {
+        let cfg = AiConfig {
+            check_interval_minutes: 0,
+            ..AiConfig::default()
+        };
+        let raw = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed = AiConfig::parse_with_migrations(&raw);
+        assert_eq!(parsed.check_interval_minutes, 0);
+        assert_eq!(parsed.masked()["check_interval_minutes"], serde_json::json!(0));
+
+        // Missing field in older configs still defaults to 60 minutes.
+        let legacy = AiConfig::parse_with_migrations(r#"{"provider": "claude", "model": "claude-sonnet-4-20250514"}"#);
+        assert_eq!(legacy.check_interval_minutes, 60);
     }
 }
