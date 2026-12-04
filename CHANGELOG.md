@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.50.4: setting the LLM health check interval to "Off" now sticks after saving** _(2026-12-04 — [`098cc8e0`](https://github.com/intelligentwolf/WolfStack/commit/098cc8e0aa6c73664c40212927973273b67b5692))_
 - **v25.50.3: GPU container bind mounts no longer raise unpackaged-file alerts, and removed or recreated containers clear cleanly** _(2026-12-01 — [`5517c8dc`](https://github.com/intelligentwolf/WolfStack/commit/5517c8dc1ed148fee46f4a09cd9928c7a9713f13))_
 - **v25.50.2: certificates reload into WolfProxy without a restart, and a full disk can no longer wipe backup exclusions or replicated certs** _(2026-11-30 — [`a532f913`](https://github.com/intelligentwolf/WolfStack/commit/a532f913c8f575485abe0ed012c608cfc9d9873b))_
 - **v25.50.1: pct exec no longer raises a false "process running from memory" alert** _(2026-11-25 — [`da6b78c8`](https://github.com/intelligentwolf/WolfStack/commit/da6b78c8452eddd469c1aa3845ec9f9c0929209d))_
