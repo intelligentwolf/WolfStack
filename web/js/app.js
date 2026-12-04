@@ -43946,7 +43946,10 @@ async function loadAiConfig() {
         if ((el = document.getElementById('ai-smtp-user'))) el.value = cfg.smtp_user || '';
         if ((el = document.getElementById('ai-smtp-pass'))) el.value = cfg.has_smtp_pass ? cfg.smtp_pass : '';
         if ((el = document.getElementById('ai-smtp-tls'))) el.value = cfg.smtp_tls || 'starttls';
-        if ((el = document.getElementById('ai-check-interval'))) el.value = cfg.check_interval_minutes || 60;
+        // 0 is the explicit "Off" setting — don't collapse falsy 0 to 60 via `|| 60`.
+        if ((el = document.getElementById('ai-check-interval'))) {
+            el.value = String(Number.isFinite(cfg.check_interval_minutes) ? cfg.check_interval_minutes : 60);
+        }
         if ((el = document.getElementById('ai-agent-max-tool-calls'))) el.value = cfg.agent_max_tool_calls || 6;
         const _limEl = document.getElementById('ai-agent-limit-enabled');
         if (_limEl) {
