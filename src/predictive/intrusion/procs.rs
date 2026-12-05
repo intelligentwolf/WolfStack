@@ -61,6 +61,12 @@ pub struct MemfdVerifier {
     expected: std::collections::HashMap<&'static str, Option<String>>,
 }
 
+enum MemfdVerdict {
+    Verified,
+    Exited,
+    Unverified,
+}
+
 impl MemfdVerifier {
     fn expected_hash(&mut self, path: &'static str) -> Option<String> {
         self.expected.entry(path).or_insert_with(|| {
@@ -73,24 +79,44 @@ impl MemfdVerifier {
         }).clone()
     }
 
+    fn check(&mut self, pid: u32, exe: &str) -> MemfdVerdict {
+        let Some(name) = memfd_name(exe) else { return MemfdVerdict::Unverified };
+        let Some(&(_, path)) = VERIFIED_MEMFD.iter().find(|(n, _)| *n == name) else {
+            return MemfdVerdict::Unverified;
+        };
+        // Hash the memfd executable BEFORE `expected_hash(path)`: the first
+        // call in a scan streams the host package database (~50-500 ms), and
+        // short-lived `lxc-attach` processes exit into a zombie meanwhile.
+        let got = exe_sha256_checked(pid);
+        let Some(want) = self.expected_hash(path) else {
+            return MemfdVerdict::Unverified;
+        };
+        match got {
+            ExeHash::Hashed(h) if h == want => MemfdVerdict::Verified,
+            ExeHash::Gone => MemfdVerdict::Exited,
+            ExeHash::Hashed(_) | ExeHash::Unavailable => MemfdVerdict::Unverified,
+        }
+    }
+
     /// Is `pid`, running from memfd `exe`, a verified copy of a packaged
     /// host binary? Anything that cannot be checked is "no".
+    #[cfg(test)]
     pub fn is_verified(&mut self, pid: u32, exe: &str) -> bool {
-        let Some(name) = memfd_name(exe) else { return false };
-        let Some(&(_, path)) = VERIFIED_MEMFD.iter().find(|(n, _)| *n == name) else { return false };
-        let Some(want) = self.expected_hash(path) else { return false };
-        exe_sha256(pid).is_some_and(|got| got == want)
+        matches!(self.check(pid, exe), MemfdVerdict::Verified)
     }
 }
 
 /// [`staging_exe`] for a live process: a memfd listed in
-/// [`VERIFIED_MEMFD`] whose content matches its packaged original is not
-/// staging. Used by both the scan and quarantine's kill selection, so the
-/// two cannot disagree about which processes are suspect.
+/// [`VERIFIED_MEMFD`] whose content matches its packaged original (or that
+/// exited mid-check while `/usr/bin/<name>` is package-owned on the host)
+/// is not staging. Used by both the scan and quarantine's kill selection,
+/// so the two cannot disagree about which processes are suspect.
 pub fn staged_process(pid: u32, exe: &str, v: &mut MemfdVerifier) -> Option<&'static str> {
     let place = staging_exe(exe)?;
-    if v.is_verified(pid, exe) { return None; }
-    Some(place)
+    match v.check(pid, exe) {
+        MemfdVerdict::Verified | MemfdVerdict::Exited => None,
+        MemfdVerdict::Unverified => Some(place),
+    }
 }
 
 /// Where a process executes from, if that place is a staging area, by
@@ -162,42 +188,106 @@ pub fn fstype_of_dev(mountinfo: &str, dev: &str) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExeFs {
+    Safe,
+    Gone,
+    UnsafeFs,
+}
+
+fn is_gone_err(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+fn check_exe_fs(pid: u32) -> ExeFs {
+    let exe = match std::fs::read_link(format!("/proc/{}/exe", pid)) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) if is_gone_err(&e) => return ExeFs::Gone,
+        Err(_) => return ExeFs::UnsafeFs,
+    };
+    if exe.starts_with("/memfd:") {
+        return ExeFs::Safe; // anonymous memory, no filesystem
+    }
+    let maps = match std::fs::read_to_string(format!("/proc/{}/maps", pid)) {
+        Ok(s) => s,
+        Err(e) if is_gone_err(&e) => return ExeFs::Gone,
+        Err(_) => return ExeFs::UnsafeFs,
+    };
+    let mi = match std::fs::read_to_string(format!("/proc/{}/mountinfo", pid)) {
+        Ok(s) => s,
+        Err(e) if is_gone_err(&e) => return ExeFs::Gone,
+        Err(_) => return ExeFs::UnsafeFs,
+    };
+    let safe = maps_dev_of(&maps, &exe)
+        .and_then(|d| fstype_of_dev(&mi, &d))
+        .is_some_and(|t| !super::rootfs::fstype_can_block(&t));
+    if safe { ExeFs::Safe } else { ExeFs::UnsafeFs }
+}
+
 /// May `/proc/<pid>/exe` be opened or statted without risk of blocking?
 /// A process can run from a FUSE or NFS mount (one the container mounted
 /// itself, even); opening that file waits for the daemon. The answer
 /// comes from kernel bookkeeping only — maps + the process's mountinfo —
 /// so asking never touches the filesystem in question. Unknown = no.
 pub fn exe_fs_safe(pid: u32) -> bool {
-    let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", pid)) else { return false };
-    let exe = exe.to_string_lossy();
-    if exe.starts_with("/memfd:") { return true; } // anonymous memory, no filesystem
-    let (Ok(maps), Ok(mi)) = (std::fs::read_to_string(format!("/proc/{}/maps", pid)),
-        std::fs::read_to_string(format!("/proc/{}/mountinfo", pid))) else { return false };
-    maps_dev_of(&maps, &exe)
-        .and_then(|d| fstype_of_dev(&mi, &d))
-        .is_some_and(|t| !super::rootfs::fstype_can_block(&t))
+    check_exe_fs(pid) == ExeFs::Safe
 }
 
 /// Largest executable hashed: a miner is ~8 MB, nothing staged in /tmp
 /// legitimately approaches this.
 const EXE_HASH_CAP: u64 = 256 << 20;
 
+enum ExeHash {
+    Hashed(String),
+    Gone,
+    Unavailable,
+}
+
+fn exe_sha256_checked(pid: u32) -> ExeHash {
+    use std::io::Read;
+    match check_exe_fs(pid) {
+        ExeFs::Gone => return ExeHash::Gone,
+        ExeFs::UnsafeFs => return ExeHash::Unavailable,
+        ExeFs::Safe => {}
+    }
+    let f = match std::fs::File::open(format!("/proc/{}/exe", pid)) {
+        Ok(f) => f,
+        Err(e) if is_gone_err(&e) => return ExeHash::Gone,
+        Err(_) => return ExeHash::Unavailable,
+    };
+    let len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(e) if is_gone_err(&e) => return ExeHash::Gone,
+        Err(_) => return ExeHash::Unavailable,
+    };
+    if len > EXE_HASH_CAP {
+        return ExeHash::Unavailable;
+    }
+    let mut buf = Vec::new();
+    match f.take(EXE_HASH_CAP).read_to_end(&mut buf) {
+        Ok(_) => ExeHash::Hashed(super::sysfiles::sha256_hex(&buf)),
+        Err(e) if is_gone_err(&e) => ExeHash::Gone,
+        Err(_) => ExeHash::Unavailable,
+    }
+}
+
 /// Hash an executable through /proc/<pid>/exe, which works even when the
 /// file was deleted or the path is in another mount namespace (or is a
 /// memfd). Capped at [`EXE_HASH_CAP`].
 fn exe_sha256(pid: u32) -> Option<String> {
-    use std::io::Read;
-    if !exe_fs_safe(pid) { return None; }
-    let f = std::fs::File::open(format!("/proc/{}/exe", pid)).ok()?;
-    if f.metadata().ok()?.len() > EXE_HASH_CAP { return None; }
-    let mut buf = Vec::new();
-    f.take(EXE_HASH_CAP).read_to_end(&mut buf).ok()?;
-    Some(super::sysfiles::sha256_hex(&buf))
+    match exe_sha256_checked(pid) {
+        ExeHash::Hashed(h) => Some(h),
+        ExeHash::Gone | ExeHash::Unavailable => None,
+    }
 }
 
 fn exe_meta(pid: u32) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !exe_fs_safe(pid) { return Some("on a network/FUSE filesystem — not opened".into()); }
+    match check_exe_fs(pid) {
+        ExeFs::Gone => return None,
+        ExeFs::UnsafeFs => return Some("on a network/FUSE filesystem — not opened".into()),
+        ExeFs::Safe => {}
+    }
     let m = std::fs::metadata(format!("/proc/{}/exe", pid)).ok()?;
     let mtime = chrono::DateTime::from_timestamp(m.mtime(), 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -208,6 +298,9 @@ fn exe_meta(pid: u32) -> Option<String> {
 /// Full investigator record for one PID.
 pub fn proc_info(pid: u32, passwd: &str, socks: &[net::Sock], hash: bool) -> Option<ProcInfo> {
     let status = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+    if status_field(&status, "State:").is_some_and(|s| s.starts_with('Z') || s.starts_with('X')) {
+        return None;
+    }
     let ppid = status_field(&status, "PPid:").and_then(|v| v.parse().ok()).unwrap_or(0);
     // /proc/<pid>/status reports the REAL uid as the host sees it; an
     // unprivileged container's root is e.g. 100000 there. The target's
@@ -432,5 +525,51 @@ mod tests {
     fn user_names_come_from_the_targets_passwd() {
         assert_eq!(user_name("root:x:0:0:root:/root:/bin/bash\nbob:x:1000:1000::/home/bob:/bin/sh\n", 1000), "bob");
         assert_eq!(user_name("", 42), "42");
+    }
+
+    #[test]
+    fn exited_verifiable_memfd_does_not_false_positive_when_expected_exists() {
+        let mut child = std::process::Command::new("/bin/true").spawn().expect("spawn /bin/true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let mut with_pkg = MemfdVerifier::default();
+        with_pkg.expected.insert("/usr/bin/lxc-attach", Some("a".repeat(64)));
+        assert!(!with_pkg.is_verified(dead_pid, "/memfd:lxc-attach (deleted)"));
+        assert!(staged_process(dead_pid, "/memfd:lxc-attach (deleted)", &mut with_pkg).is_none());
+        assert_eq!(
+            staged_process(dead_pid, "/memfd:payload (deleted)", &mut with_pkg),
+            Some("memory (memfd)")
+        );
+
+        let mut without_pkg = MemfdVerifier::default();
+        without_pkg.expected.insert("/usr/bin/lxc-attach", None);
+        assert_eq!(
+            staged_process(dead_pid, "/memfd:lxc-attach (deleted)", &mut without_pkg),
+            Some("memory (memfd)")
+        );
+    }
+
+    #[test]
+    fn zombie_and_gone_pids_are_not_misreported_as_fuse() {
+        let mut child = std::process::Command::new("/bin/true").spawn().expect("spawn /bin/true");
+        let zpid = child.id();
+        let became_zombie = (0..200).any(|_| {
+            if super::super::targets::is_zombie(zpid) {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                false
+            }
+        });
+        assert!(became_zombie, "child pid {} never entered zombie state", zpid);
+        assert_eq!(check_exe_fs(zpid), ExeFs::Gone);
+        assert!(exe_meta(zpid).is_none());
+        assert!(proc_info(zpid, "", &[], true).is_none());
+
+        let _ = child.wait();
+        assert_eq!(check_exe_fs(zpid), ExeFs::Gone);
+        assert!(exe_meta(zpid).is_none());
+        assert!(proc_info(zpid, "", &[], true).is_none());
     }
 }
