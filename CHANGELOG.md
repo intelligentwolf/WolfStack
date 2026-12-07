@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.50.6: WolfHost installs current Roundcube/PrestaShop/Joomla, AppStore ISOs/images updated, weekly freshness check added** _(2026-12-07 — [`7de70f33`](https://github.com/intelligentwolf/WolfStack/commit/7de70f33fa509a8a16ba1ef7e0d8437eae5e8917))_
 - **v25.50.5: short-lived lxc-attach runs no longer trigger false /memfd:lxc-attach alerts** _(2026-12-05 — [`29dbc5f2`](https://github.com/intelligentwolf/WolfStack/commit/29dbc5f2376e6df539e73df6d9319bcc25c639f7))_
 - **v25.50.4: setting the LLM health check interval to "Off" now sticks after saving** _(2026-12-04 — [`098cc8e0`](https://github.com/intelligentwolf/WolfStack/commit/098cc8e0aa6c73664c40212927973273b67b5692))_
 - **v25.50.3: GPU container bind mounts no longer raise unpackaged-file alerts, and removed or recreated containers clear cleanly** _(2026-12-01 — [`5517c8dc`](https://github.com/intelligentwolf/WolfStack/commit/5517c8dc1ed148fee46f4a09cd9928c7a9713f13))_
