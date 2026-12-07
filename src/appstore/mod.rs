@@ -2914,7 +2914,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 // Known-good pin; install_vm auto-resolves a newer version
                 // by scraping the directory index if this 404s (Proxmox ships
                 // no stable `_latest.iso` alias — file name carries the ver).
-                iso_url: "https://enterprise.proxmox.com/iso/proxmox-backup-server_4.1-1.iso".into(),
+                iso_url: "https://enterprise.proxmox.com/iso/proxmox-backup-server_4.2-1.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 // Small OS disk (PBS installs in ~4 GB — 16 gives plenty of headroom)
@@ -2965,7 +2965,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://opnsense.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://mirror.dns-root.de/opnsense/releases/26.1.2/OPNsense-26.1.2-dvd-amd64.iso.bz2".into(),
+                iso_url: "https://mirror.dns-root.de/opnsense/releases/26.7/OPNsense-26.7-dvd-amd64.iso.bz2".into(),
                 memory_mb: 2048,
                 cores: 2,
                 disk_gb: 20,
@@ -2998,7 +2998,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://www.proxmox.com/proxmox-ve".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://enterprise.proxmox.com/iso/proxmox-ve_9.1-1.iso".into(),
+                iso_url: "https://enterprise.proxmox.com/iso/proxmox-ve_9.3-1.iso".into(),
                 memory_mb: 8192,
                 cores: 4,
                 disk_gb: 64,
@@ -3023,7 +3023,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://harvesterhci.io".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://releases.rancher.com/harvester/v1.7.1/harvester-v1.7.1-amd64.iso".into(),
+                iso_url: "https://releases.rancher.com/harvester/v1.9.1/harvester-v1.9.1-amd64.iso".into(),
                 memory_mb: 32768,
                 cores: 8,
                 disk_gb: 250,
@@ -3047,7 +3047,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://www.truenas.com/truenas-community-edition/".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.2.1/TrueNAS-SCALE-25.10.2.1.iso".into(),
+                iso_url: "https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.8/TrueNAS-SCALE-25.10.8.iso".into(),
                 memory_mb: 16384,
                 cores: 4,
                 disk_gb: 32,
@@ -3065,14 +3065,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "ubuntu-server".into(),
-            name: "Ubuntu Server 24.04 LTS".into(),
+            name: "Ubuntu Server 26.04 LTS".into(),
             icon: "🐧".into(),
             category: "Operating System".into(),
-            description: "Ubuntu Server 24.04 LTS (Noble Numbat). Long-term support through 2029, subiquity text-mode installer. Defaults sized for a lightweight server workload — scale up for database / app workloads.".into(),
+            description: "Ubuntu Server 26.04 LTS (Resolute Raccoon). Long-term support through 2031, subiquity text-mode installer. Defaults sized for a lightweight server workload — scale up for database / app workloads.".into(),
             website: Some("https://ubuntu.com/server".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://releases.ubuntu.com/24.04/ubuntu-24.04.4-live-server-amd64.iso".into(),
+                iso_url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso".into(),
                 memory_mb: 2048,
                 cores: 2,
                 disk_gb: 25,
@@ -3096,7 +3096,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://www.debian.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.5.0-amd64-netinst.iso".into(),
+                iso_url: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso".into(),
                 memory_mb: 1024,
                 cores: 1,
                 disk_gb: 20,
@@ -3113,14 +3113,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "rocky-linux".into(),
-            name: "Rocky Linux 9".into(),
+            name: "Rocky Linux 10".into(),
             icon: "🪨".into(),
             category: "Operating System".into(),
-            description: "Enterprise Linux rebuild (bug-for-bug compatible with RHEL 9). Community-driven, led by one of the original CentOS founders. Uses the Anaconda graphical installer.".into(),
+            description: "Enterprise Linux rebuild (bug-for-bug compatible with RHEL 10). Community-driven, led by one of the original CentOS founders. Uses the Anaconda graphical installer.".into(),
             website: Some("https://rockylinux.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9-latest-x86_64-minimal.iso".into(),
+                iso_url: "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/Rocky-10-latest-x86_64-minimal.iso".into(),
                 memory_mb: 2048,
                 cores: 2,
                 disk_gb: 20,
@@ -3137,14 +3137,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "almalinux".into(),
-            name: "AlmaLinux 9".into(),
+            name: "AlmaLinux 10".into(),
             icon: "🏔️".into(),
             category: "Operating System".into(),
-            description: "Enterprise Linux rebuild (1:1 binary compatible with RHEL 9). Backed by CloudLinux and the AlmaLinux Foundation. Uses the Anaconda graphical installer.".into(),
+            description: "Enterprise Linux rebuild (1:1 binary compatible with RHEL 10). Backed by CloudLinux and the AlmaLinux Foundation. Uses the Anaconda graphical installer.".into(),
             website: Some("https://almalinux.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://repo.almalinux.org/almalinux/9/isos/x86_64/AlmaLinux-9-latest-x86_64-minimal.iso".into(),
+                iso_url: "https://repo.almalinux.org/almalinux/10/isos/x86_64/AlmaLinux-10-latest-x86_64-minimal.iso".into(),
                 memory_mb: 2048,
                 cores: 2,
                 disk_gb: 20,
@@ -3161,14 +3161,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "fedora-server".into(),
-            name: "Fedora Server 43".into(),
+            name: "Fedora Server 45".into(),
             icon: "🎩".into(),
             category: "Operating System".into(),
             description: "Fedora Server — community-driven, leading-edge kernel and toolchain, six-month release cadence. Uses the Anaconda graphical installer. Typically what RHEL becomes in a year or two.".into(),
             website: Some("https://fedoraproject.org/server/".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://download.fedoraproject.org/pub/fedora/linux/releases/43/Server/x86_64/iso/Fedora-Server-dvd-x86_64-43-1.6.iso".into(),
+                iso_url: "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Server/x86_64/iso/Fedora-Server-dvd-x86_64-45-1.4.iso".into(),
                 memory_mb: 2048,
                 cores: 2,
                 disk_gb: 20,
@@ -3192,7 +3192,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://alpinelinux.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-virt-3.23.3-x86_64.iso".into(),
+                iso_url: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-virt-3.25.0-x86_64.iso".into(),
                 memory_mb: 512,
                 cores: 1,
                 disk_gb: 4,
@@ -3212,14 +3212,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "ubuntu-desktop".into(),
-            name: "Ubuntu Desktop 24.04 LTS".into(),
+            name: "Ubuntu Desktop 26.04 LTS".into(),
             icon: "🖥️".into(),
             category: "Desktop OS".into(),
-            description: "Ubuntu Desktop 24.04 LTS with GNOME. Long-term support through 2029. The live ISO also installs — pick 'Install Ubuntu' from the welcome dialog.".into(),
+            description: "Ubuntu Desktop 26.04 LTS with GNOME. Long-term support through 2031. The live ISO also installs — pick 'Install Ubuntu' from the welcome dialog.".into(),
             website: Some("https://ubuntu.com/desktop".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://releases.ubuntu.com/24.04/ubuntu-24.04.4-desktop-amd64.iso".into(),
+                iso_url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3260,14 +3260,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "fedora-workstation".into(),
-            name: "Fedora Workstation 43".into(),
+            name: "Fedora Workstation 45".into(),
             icon: "🎨".into(),
             category: "Desktop OS".into(),
             description: "Fedora Workstation with GNOME — showcase for newest GNOME, kernel, and toolchain. Red Hat's upstream desktop platform. Live ISO includes a 'Install to Hard Drive' shortcut.".into(),
             website: Some("https://fedoraproject.org/workstation/".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://download.fedoraproject.org/pub/fedora/linux/releases/43/Workstation/x86_64/iso/Fedora-Workstation-Live-43-1.6.x86_64.iso".into(),
+                iso_url: "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/Fedora-Workstation-Live-45-1.4.x86_64.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3284,14 +3284,14 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
 
         AppManifest {
             id: "kubuntu".into(),
-            name: "Kubuntu 24.04 LTS".into(),
+            name: "Kubuntu 26.04 LTS".into(),
             icon: "🅺".into(),
             category: "Desktop OS".into(),
-            description: "Ubuntu 24.04 LTS with the KDE Plasma desktop. Officially recognised Ubuntu flavour, LTS through 2029. Pick 'Install Kubuntu' from the welcome dialog.".into(),
+            description: "Ubuntu 26.04 LTS with the KDE Plasma desktop. Officially recognised Ubuntu flavour, LTS through 2031. Pick 'Install Kubuntu' from the welcome dialog.".into(),
             website: Some("https://kubuntu.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/kubuntu-24.04.4-desktop-amd64.iso".into(),
+                iso_url: "https://cdimage.ubuntu.com/kubuntu/releases/26.04/release/kubuntu-26.04.1-desktop-amd64.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3315,7 +3315,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://www.debian.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.5.0-amd64-gnome.iso".into(),
+                iso_url: "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-gnome.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3339,7 +3339,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://endeavouros.com".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://mirror.alpix.eu/endeavouros/iso/EndeavourOS_Titan-2026.03.06.iso".into(),
+                iso_url: "https://mirror.alpix.eu/endeavouros/iso/EndeavourOS_Titan-Nova-2026.08.15.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3363,7 +3363,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://cachyos.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://sourceforge.net/projects/cachyos-arch/files/gui-installer/desktop/260308/cachyos-desktop-linux-260308.iso/download".into(),
+                iso_url: "https://mirror.cachyos.org/ISO/desktop/261123/cachyos-desktop-linux-261123.iso".into(),
                 memory_mb: 4096,
                 cores: 2,
                 disk_gb: 40,
@@ -3772,7 +3772,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             description: "Distributed search and analytics engine for all types of data".into(),
             website: Some("https://www.elastic.co/elasticsearch".into()),
             docker: Some(DockerTarget {
-                image: "docker.elastic.co/elasticsearch/elasticsearch:8.13.0".into(),
+                image: "docker.elastic.co/elasticsearch/elasticsearch:9.5.7".into(),
                 ports: vec!["9200:9200".into(), "9300:9300".into()],
                 env: vec![
                     "discovery.type=single-node".into(),
@@ -3852,7 +3852,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             description: "Professional publishing platform for blogs and newsletters".into(),
             website: Some("https://ghost.org".into()),
             docker: Some(DockerTarget {
-                image: "ghost:5-alpine".into(),
+                image: "ghost:6-alpine".into(),
                 ports: vec!["2368:2368".into()],
                 env: vec![
                     "url=${SITE_URL}".into(),
@@ -4373,7 +4373,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             description: "Document-oriented NoSQL database for modern applications".into(),
             website: Some("https://www.mongodb.com".into()),
             docker: Some(DockerTarget {
-                image: "mongo:7".into(),
+                image: "mongo:8".into(),
                 ports: vec!["27017:27017".into()],
                 env: vec![
                     "MONGO_INITDB_ROOT_USERNAME=${DB_USER}".into(),
@@ -4999,7 +4999,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             description: "Modern reverse proxy and load balancer with auto SSL".into(),
             website: Some("https://traefik.io".into()),
             docker: Some(DockerTarget {
-                image: "traefik:v3.0".into(),
+                image: "traefik:v3".into(),
                 ports: vec!["80:80".into(), "443:443".into(), "8083:8080".into()],
                 env: vec![],
                 volumes: vec!["/var/run/docker.sock:/var/run/docker.sock:ro".into(), "traefik_data:/etc/traefik".into()],
@@ -5286,7 +5286,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs".into(),
                     "git clone https://github.com/louislam/uptime-kuma.git /opt/uptime-kuma".into(),
                     "cd /opt/uptime-kuma && npm run setup".into(),
@@ -5405,7 +5405,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git nodejs npm python3 python3-pip".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs".into(),
                     "git clone https://github.com/OpenCTI-Platform/opencti.git /opt/opencti".into(),
                     "cd /opt/opencti && npm install".into(),
                 ],
@@ -5470,7 +5470,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs postgresql redis-server".into(),
                     "systemctl enable postgresql redis-server".into(),
                     "systemctl start postgresql redis-server".into(),
@@ -5599,7 +5599,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs mongodb-org || apt-get install -y nodejs".into(),
                     "git clone https://github.com/Infisical/infisical.git /opt/infisical".into(),
                     "cd /opt/infisical && npm install".into(),
@@ -5632,7 +5632,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs".into(),
                     "git clone https://github.com/CorentinTh/it-tools.git /opt/it-tools".into(),
                     "cd /opt/it-tools && npm install && npm run build".into(),
@@ -5697,7 +5697,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs".into(),
                     "git clone https://github.com/excalidraw/excalidraw.git /opt/excalidraw".into(),
                     "cd /opt/excalidraw && npm install && npm run build:app".into(),
@@ -5734,7 +5734,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 architecture: crate::containers::host_container_arch().into(),
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git postgresql".into(),
-                    "curl -fsSL https://deb.nodesource.com/setup_20.x | bash -".into(),
+                    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -".into(),
                     "apt-get install -y nodejs".into(),
                     "systemctl enable --now postgresql".into(),
                     "su - postgres -c \"createuser rallly && createdb -O rallly rallly\"".into(),
@@ -5840,7 +5840,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git make gcc".into(),
                     // Arch-aware: the Go toolchain names releases amd64 / arm64.
-                    "A=$(uname -m); case $A in x86_64) A=amd64;; aarch64) A=arm64;; esac; curl -fsSL https://go.dev/dl/go1.22.0.linux-$A.tar.gz | tar -C /usr/local -xzf -".into(),
+                    "A=$(uname -m); case $A in x86_64) A=amd64;; aarch64) A=arm64;; esac; curl -fsSL https://go.dev/dl/go1.27.4.linux-$A.tar.gz | tar -C /usr/local -xzf -".into(),
                     "export PATH=$PATH:/usr/local/go/bin && git clone https://github.com/sipeed/picoclaw.git /opt/picoclaw".into(),
                     "cd /opt/picoclaw && export PATH=$PATH:/usr/local/go/bin && make deps && make build".into(),
                     "cp /opt/picoclaw/config/config.example.json /opt/picoclaw/config/config.json".into(),
@@ -9507,7 +9507,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
         AppManifest { id: "rethinkdb".into(), name: "RethinkDB".into(), icon: "🔄".into(), category: "Database".into(), description: "Real-time database with change feeds for push architectures".into(), website: Some("https://rethinkdb.com".into()), docker: Some(DockerTarget { image: "rethinkdb:latest".into(), ports: vec!["8080:8080".into(), "28015:28015".into()], env: vec![], volumes: vec!["rethinkdb_data:/data".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
         AppManifest { id: "couchdb".into(), name: "Apache CouchDB".into(), icon: "🛋️".into(), category: "Database".into(), description: "Document-oriented database with HTTP API and replication".into(), website: Some("https://couchdb.apache.org".into()), docker: Some(DockerTarget { image: "couchdb:latest".into(), ports: vec!["5984:5984".into()], env: vec!["COUCHDB_USER=admin".into(), "COUCHDB_PASSWORD=${ADMIN_PASSWORD}".into()], volumes: vec!["couchdb_data:/opt/couchdb/data".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![UserInput { id: "ADMIN_PASSWORD".into(), label: "Admin Password".into(), input_type: "password".into(), default: None, required: true, placeholder: Some("CouchDB admin password".into()), options: vec![] }] },
         AppManifest { id: "nats".into(), name: "NATS".into(), icon: "⚡".into(), category: "Database".into(), description: "Cloud-native messaging system for microservices".into(), website: Some("https://nats.io".into()), docker: Some(DockerTarget { image: "nats:latest".into(), ports: vec!["4222:4222".into(), "8222:8222".into()], env: vec![], volumes: vec!["nats_data:/data".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
-        AppManifest { id: "rabbitmq".into(), name: "RabbitMQ".into(), icon: "🐰".into(), category: "Database".into(), description: "Message broker with management UI — queues, topics, exchanges".into(), website: Some("https://www.rabbitmq.com".into()), docker: Some(DockerTarget { image: "rabbitmq:3-management".into(), ports: vec!["5672:5672".into(), "15672:15672".into()], env: vec!["RABBITMQ_DEFAULT_USER=admin".into(), "RABBITMQ_DEFAULT_PASS=${ADMIN_PASSWORD}".into()], volumes: vec!["rabbitmq_data:/var/lib/rabbitmq".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![UserInput { id: "ADMIN_PASSWORD".into(), label: "Admin Password".into(), input_type: "password".into(), default: None, required: true, placeholder: Some("RabbitMQ admin password".into()), options: vec![] }] },
+        AppManifest { id: "rabbitmq".into(), name: "RabbitMQ".into(), icon: "🐰".into(), category: "Database".into(), description: "Message broker with management UI — queues, topics, exchanges".into(), website: Some("https://www.rabbitmq.com".into()), docker: Some(DockerTarget { image: "rabbitmq:4-management".into(), ports: vec!["5672:5672".into(), "15672:15672".into()], env: vec!["RABBITMQ_DEFAULT_USER=admin".into(), "RABBITMQ_DEFAULT_PASS=${ADMIN_PASSWORD}".into()], volumes: vec!["rabbitmq_data:/var/lib/rabbitmq".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![UserInput { id: "ADMIN_PASSWORD".into(), label: "Admin Password".into(), input_type: "password".into(), default: None, required: true, placeholder: Some("RabbitMQ admin password".into()), options: vec![] }] },
         AppManifest { id: "kafka-ui".into(), name: "Kafka UI".into(), icon: "📊".into(), category: "Database".into(), description: "Web UI for Apache Kafka cluster management".into(), website: Some("https://github.com/provectus/kafka-ui".into()), docker: Some(DockerTarget { image: "provectuslabs/kafka-ui:latest".into(), ports: vec!["8080:8080".into()], env: vec!["KAFKA_CLUSTERS_0_NAME=local".into(), "KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=${KAFKA_HOST}".into()], volumes: vec![], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![UserInput { id: "KAFKA_HOST".into(), label: "Kafka Bootstrap Server".into(), input_type: "text".into(), default: Some("kafka:9092".into()), required: true, placeholder: None, options: vec![] }] },
 
         AppManifest { id: "wg-easy".into(), name: "WireGuard Easy".into(), icon: "🔒".into(), category: "Networking".into(), description: "WireGuard VPN with a simple web UI for managing clients".into(), website: Some("https://github.com/wg-easy/wg-easy".into()), docker: Some(DockerTarget { image: "ghcr.io/wg-easy/wg-easy:latest".into(), ports: vec!["51820:51820/udp".into(), "51821:51821".into()], env: vec!["WG_HOST=${PUBLIC_IP}".into(), "PASSWORD_HASH=${ADMIN_PASSWORD}".into()], volumes: vec!["wg_easy_data:/etc/wireguard".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![UserInput { id: "PUBLIC_IP".into(), label: "Public IP".into(), input_type: "text".into(), default: None, required: true, placeholder: Some("Your server's public IP".into()), options: vec![] }, UserInput { id: "ADMIN_PASSWORD".into(), label: "Admin Password".into(), input_type: "password".into(), default: None, required: true, placeholder: Some("Web UI password".into()), options: vec![] }] },
@@ -10033,7 +10033,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
         AppManifest { id: "appflowy".into(), name: "AppFlowy".into(), icon: "📝".into(), category: "Other".into(), description: "Open-source Notion alternative — notes, wikis, and project management".into(), website: Some("https://appflowy.io".into()), docker: Some(DockerTarget { image: "appflowyio/appflowy-cloud:latest".into(), ports: vec!["9025:9025".into()], env: vec![], volumes: vec!["appflowy_data:/data".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
         AppManifest { id: "firefly-iii".into(), name: "Firefly III".into(), icon: "💰".into(), category: "Other".into(), description: "Personal finance manager — budgets, transactions, reports and charts".into(), website: Some("https://firefly-iii.org".into()), docker: Some(DockerTarget { image: "fireflyiii/core:latest".into(), ports: vec!["8084:8080".into()], env: vec!["APP_KEY=SomeRandomStringOf32CharsExactly".into(), "DB_CONNECTION=sqlite".into(), "TRUSTED_PROXIES=**".into()], volumes: vec!["firefly_upload:/var/www/html/storage/upload".into(), "firefly_db:/var/www/html/storage/database".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
         AppManifest { id: "erpnext".into(), name: "ERPNext".into(), icon: "🏢".into(), category: "Other".into(), description: "Full open-source ERP — accounting, inventory, HR, CRM, manufacturing".into(), website: Some("https://erpnext.com".into()), docker: Some(DockerTarget { image: "frappe/erpnext:latest".into(), ports: vec!["8082:8080".into()], env: vec![], volumes: vec!["erpnext_sites:/home/frappe/frappe-bench/sites".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
-        AppManifest { id: "odoo".into(), name: "Odoo".into(), icon: "🏭".into(), category: "Other".into(), description: "Business suite — CRM, eCommerce, accounting, inventory, project management".into(), website: Some("https://www.odoo.com".into()), docker: Some(DockerTarget { image: "odoo:17".into(), ports: vec!["8069:8069".into()], env: vec![], volumes: vec!["odoo_data:/var/lib/odoo".into(), "odoo_config:/etc/odoo".into(), "odoo_addons:/mnt/extra-addons".into()], sidecars: vec![DockerSidecar { name_suffix: "db".into(), image: "postgres:16".into(), ports: vec![], env: vec!["POSTGRES_USER=odoo".into(), "POSTGRES_PASSWORD=odoo".into(), "POSTGRES_DB=postgres".into(), "PGDATA=/var/lib/postgresql/data/pgdata".into()], volumes: vec!["odoo_db:/var/lib/postgresql/data/pgdata".into()] , cmd: vec![], post_install_exec: vec![] }], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
+        AppManifest { id: "odoo".into(), name: "Odoo".into(), icon: "🏭".into(), category: "Other".into(), description: "Business suite — CRM, eCommerce, accounting, inventory, project management".into(), website: Some("https://www.odoo.com".into()), docker: Some(DockerTarget { image: "odoo:20".into(), ports: vec!["8069:8069".into()], env: vec![], volumes: vec!["odoo_data:/var/lib/odoo".into(), "odoo_config:/etc/odoo".into(), "odoo_addons:/mnt/extra-addons".into()], sidecars: vec![DockerSidecar { name_suffix: "db".into(), image: "postgres:16".into(), ports: vec![], env: vec!["POSTGRES_USER=odoo".into(), "POSTGRES_PASSWORD=odoo".into(), "POSTGRES_DB=postgres".into(), "PGDATA=/var/lib/postgresql/data/pgdata".into()], volumes: vec!["odoo_db:/var/lib/postgresql/data/pgdata".into()] , cmd: vec![], post_install_exec: vec![] }], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
 
         // Media / Home
         AppManifest { id: "notifiarr".into(), name: "Notifiarr".into(), icon: "🔔".into(), category: "Media".into(), description: "Notification aggregator for Sonarr, Radarr, Lidarr, Readarr and other *arr apps".into(), website: Some("https://notifiarr.com".into()), docker: Some(DockerTarget { image: "golift/notifiarr:latest".into(), ports: vec!["5454:5454".into()], env: vec![], volumes: vec!["notifiarr_config:/config".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },

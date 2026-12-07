@@ -1,0 +1,72 @@
+# Software library freshness & URL reachability check.
+#
+# WHY: WolfHost one-click installers and AppStore manifests distribute
+# third-party web apps, runtimes, container images, and VM ISOs. Pinned
+# tarballs or distro point releases silently go stale (shipping known CVEs
+# or 404ing). This runs weekly and whenever installer/catalog sources change,
+# keeping a single tracking issue up to date if any item falls behind.
+#
+# Deliberately NOT part of release.yml so an upstream release published hours
+# before an urgent security release does not block unrelated fixes from shipping.
+name: Software Library Freshness
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'   # Mondays 06:37 UTC
+  push:
+    branches: [master, beta]
+    paths:
+      - 'src/wolfhost/provisioning/apps.rs'
+      - 'src/appstore/**'
+      - 'scripts/check-software-library.py'
+      - '.github/workflows/software-library-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-library:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Org policy requires full-SHA pins; same pin as security-audit.yml.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Run checker offline self-tests
+        run: python3 scripts/check-software-library.py --self-test
+
+      - name: Check software library versions and URLs
+        id: check
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          python3 scripts/check-software-library.py --markdown-report /tmp/software-library-report.md
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Update tracking issue on scheduled or manual runs
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_EXIT: ${{ steps.check.outputs.exit_code }}
+        run: |
+          TITLE="Software library updates available"
+          ISSUE_NUM=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          if [ "$CHECK_EXIT" != "0" ]; then
+            if [ -n "$ISSUE_NUM" ]; then
+              gh issue edit "$ISSUE_NUM" --body-file /tmp/software-library-report.md
+            else
+              gh issue create --title "$TITLE" --body-file /tmp/software-library-report.md
+            fi
+          elif [ -n "$ISSUE_NUM" ]; then
+            gh issue close "$ISSUE_NUM" --comment "All software library items are now up to date."
+          fi
+
+      - name: Fail job if stale or broken software was found
+        if: steps.check.outputs.exit_code != '0'
+        run: |
+          echo "Software library check failed; see report above."
+          exit 1
