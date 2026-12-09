@@ -513,6 +513,26 @@ fn stamp_of(root: &RootFs, inst: &Installed, p: &Pristine) -> Stamp {
         .fold((0, 0), |(t, n), c| (t.max(c), n + 1))
 }
 
+/// Re-read `{dir}/package.json` when a cached install's files change or
+/// cache expires, so an in-place npm/yarn/pnpm upgrade updates the tracked
+/// version instead of comparing new files against the stale old tarball.
+/// Unreadable or mismatched `package.json` keeps the cached version so
+/// `compare()` still surfaces tampering.
+fn refresh_installed(target_key: &str, root: &RootFs, inst: &mut Installed) -> bool {
+    let rel_dir = inst.dir.trim_start_matches('/');
+    let Some(fresh) = installed_at(root, rel_dir, inst.name) else { return false };
+    if fresh.version == inst.version { return false; }
+    inst.version = fresh.version.clone();
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, list)) = st.discovered.get_mut(target_key) {
+        for d in list.iter_mut().filter(|d| d.dir == inst.dir) {
+            d.version = fresh.version.clone();
+        }
+    }
+    st.verified.remove(&(target_key.to_string(), inst.dir.clone()));
+    true
+}
+
 /// One target's results this tick: (install, outcome) for every install
 /// with a known outcome. `deadline` and `fetches` are shared across all
 /// targets of the tick.
@@ -537,19 +557,32 @@ pub fn check_target(
         }
     };
     let mut out = Vec::new();
-    for inst in installs {
+    for mut inst in installs {
         let ckey = (target_key.to_string(), inst.dir.clone());
         if root.is_missing(&inst.dir) {
             forget_install(target_key, &ckey);
             out.push((inst, Outcome::Gone));
             continue;
         }
+        let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner()).verified.get(&ckey).cloned();
+        if let Some(c) = &cached
+            && c.version == inst.version
+            && now - c.checked_at < REVERIFY_SECS
+            && valid_version(&inst.version)
+            && let Some(p) = load_pristine(inst.name, &inst.version)
+            && stamp_of(root, &inst, &p) == c.stamp
+        {
+            out.push((inst, c.outcome.clone()));
+            continue;
+        }
+        if refresh_installed(target_key, root, &mut inst) {
+            cached = None;
+        }
         if !valid_version(&inst.version) {
             let why = format!("its package.json version {:?} is not a release version", inst.version);
             out.push((inst, Outcome::Unpublished(why)));
             continue;
         }
-        let cached = STATE.lock().unwrap_or_else(|e| e.into_inner()).verified.get(&ckey).cloned();
         let pristine = match load_pristine(inst.name, &inst.version) {
             Some(p) => Some(p),
             None if Instant::now() < deadline && *fetches < FETCHES_PER_TICK => {
@@ -576,12 +609,6 @@ pub fn check_target(
             if let Some(c) = cached.filter(|c| c.version == inst.version) { out.push((inst, c.outcome)); }
             continue;
         };
-        if let Some(c) = &cached
-            && c.version == inst.version && now - c.checked_at < REVERIFY_SECS
-            && stamp_of(root, &inst, &p) == c.stamp {
-            out.push((inst, c.outcome.clone()));
-            continue;
-        }
         if Instant::now() >= deadline {
             if let Some(c) = cached.filter(|c| c.version == inst.version) { out.push((inst, c.outcome)); }
             continue;
@@ -781,5 +808,85 @@ mod tests {
         // Repointing the binary IS a change.
         let evil = br#"{"name":"vite","version":"6.4.2","bin":{"vite":"bin/.x.js"},"main":"./dist/node/index.js"}"#;
         assert_ne!(code_fields(published), code_fields(evil));
+    }
+
+    #[test]
+    fn in_place_upgrade_refreshes_cached_version() {
+        let base = std::env::temp_dir().join(format!("ws-npm-upgrade-{}", std::process::id()));
+        let dir = base.join("node_modules/vite");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"vite","version":"8.2.1"}"#).unwrap();
+
+        let root = RootFs::for_pid(std::process::id()).expect("open own root");
+        let key = format!("test:upgrade-{}", std::process::id());
+        let dir_str = dir.to_str().unwrap().to_string();
+        let mut inst = Installed { dir: dir_str.clone(), name: "vite", version: "8.2.1".into() };
+
+        {
+            let mut st = STATE.lock().unwrap();
+            st.discovered.insert(key.clone(), (100, vec![inst.clone()]));
+            st.verified.insert(
+                (key.clone(), dir_str.clone()),
+                CacheEntry { version: "8.2.1".into(), stamp: (100, 1), checked_at: 100, outcome: Outcome::Clean },
+            );
+        }
+
+        // Simulate yarn/npm upgrading vite in place within the discovery window.
+        std::fs::write(dir.join("package.json"), r#"{"name":"vite","version":"8.3.8"}"#).unwrap();
+        assert!(refresh_installed(&key, &root, &mut inst));
+        assert_eq!(inst.version, "8.3.8");
+
+        {
+            let mut st = STATE.lock().unwrap();
+            assert_eq!(st.discovered.get(&key).unwrap().1[0].version, "8.3.8");
+            assert!(!st.verified.contains_key(&(key.clone(), dir_str.clone())));
+            st.discovered.remove(&key);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_target_rereads_version_after_in_place_change() {
+        let base = std::env::temp_dir().join(format!("ws-npm-reread-{}", std::process::id()));
+        let dir = base.join("node_modules/vite");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Use a non-release version after upgrade so check_target never touches the network.
+        std::fs::write(dir.join("package.json"), r#"{"name":"vite","version":"latest"}"#).unwrap();
+
+        let root = RootFs::for_pid(std::process::id()).expect("open own root");
+        let key = format!("test:reread-{}", std::process::id());
+        let cached_inst = Installed { dir: dir.to_str().unwrap().to_string(), name: "vite", version: "8.2.1".into() };
+        STATE.lock().unwrap().discovered.insert(key.clone(), (100, vec![cached_inst]));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fetches = FETCHES_PER_TICK;
+        let res = check_target(&key, &root, 101, deadline, &mut fetches);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0.version, "latest");
+        assert!(matches!(res[0].1, Outcome::Unpublished(_)));
+
+        STATE.lock().unwrap().discovered.remove(&key);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_package_json_preserves_cached_version() {
+        let base = std::env::temp_dir().join(format!("ws-npm-corrupt-{}", std::process::id()));
+        let dir = base.join("node_modules/vite");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = RootFs::for_pid(std::process::id()).expect("open own root");
+        let key = format!("test:corrupt-{}", std::process::id());
+        let mut inst = Installed { dir: dir.to_str().unwrap().to_string(), name: "vite", version: "8.2.1".into() };
+
+        std::fs::write(dir.join("package.json"), b"{not valid json").unwrap();
+        assert!(!refresh_installed(&key, &root, &mut inst));
+        assert_eq!(inst.version, "8.2.1");
+
+        std::fs::write(dir.join("package.json"), br#"{"name":"other-pkg","version":"9.9.9"}"#).unwrap();
+        assert!(!refresh_installed(&key, &root, &mut inst));
+        assert_eq!(inst.version, "8.2.1");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
