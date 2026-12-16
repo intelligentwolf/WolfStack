@@ -25950,6 +25950,7 @@ async function renderFleetSecurity() {
         wrap(fleetLoadAntivirus()),
         wrap(fleetLoadThreatIntel()),
         wrap(fleetLoadBruteforce()),
+        wrap(secretAuditRender()),
     ]);
     fleetSecMarkRefreshDone();
 }
@@ -26850,11 +26851,11 @@ async function secretAuditRender() {
                 : `${findings.length} credential audit finding${findings.length > 1 ? 's' : ''}`;
             // Rotate-now for the default-secret case; Dismiss otherwise.
             const actionBtn = defaultSecret
-                ? `<button onclick="selectView('settings'); switchSettingsTab('security'); setTimeout(function(){ document.getElementById('secret-audit-card')?.scrollIntoView({behavior:'smooth'}); secretAuditCoordinatedRotate(); }, 300); return false;" class="btn btn-sm" style="background:var(--danger,#ef4444); color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; white-space:nowrap; font-weight:600;">Rotate now</button>`
+                ? `<button onclick="selectView('fleet-security'); fsecTab('hardening'); setTimeout(function(){ document.getElementById('secret-audit-card')?.scrollIntoView({behavior:'smooth'}); secretAuditCoordinatedRotate(); }, 300); return false;" class="btn btn-sm" style="background:var(--danger,#ef4444); color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; white-space:nowrap; font-weight:600;">Rotate now</button>`
                 : `<button onclick="sessionStorage.setItem('${vlanEsc(dismissedKey)}','1'); document.getElementById('secret-audit-banner').style.display='none';" class="btn btn-sm" style="background:transparent; color:var(--text-secondary); border:1px solid var(--border); padding:6px 12px; border-radius:6px; cursor:pointer; white-space:nowrap;">Dismiss</button>`;
             const body = defaultSecret
                 ? `This node authenticates with the cluster secret published in WolfStack's source. Rotating to a per-install secret takes one click and is coordinated across every peer — the cluster keeps working during the rolling restart.`
-                : `Open <a href="#" onclick="selectView('settings'); switchSettingsTab('security'); document.getElementById('secret-audit-card')?.scrollIntoView({behavior:'smooth'}); return false;" style="color:var(--text-primary); text-decoration:underline;">Settings → Security → Credential audit</a> to review and rotate.`;
+                : `Open <a href="#" onclick="selectView('fleet-security'); fsecTab('hardening'); setTimeout(function(){ document.getElementById('secret-audit-card')?.scrollIntoView({behavior:'smooth'}); }, 50); return false;" style="color:var(--text-primary); text-decoration:underline;">Fleet Security → Hardening → Credential audit</a> to review and rotate.`;
             banner.innerHTML = `
                 <div style="display:flex; align-items:flex-start; gap:12px;">
                     <div style="font-size:20px; line-height:1;"><span class="ws-icon-clean-wrap" data-icon="warning"></span></div>

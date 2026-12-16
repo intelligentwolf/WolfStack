@@ -98,7 +98,7 @@ fn check_cluster_secret_default(out: &mut Vec<Finding>) {
                  WolfStack — or who reads the source on GitHub — has the \
                  same key your cluster uses to authorise X-WolfStack-Secret \
                  calls between nodes.".into(),
-        remediation: "Settings → Security → Rotate cluster secret. The \
+        remediation: "Fleet Security → Hardening → Credential audit. The \
                       coordinated rotation pushes a fresh per-install \
                       secret to every peer in one click; existing peers \
                       keep working until the new secret is acknowledged \
