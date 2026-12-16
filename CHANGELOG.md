@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.51.1: open Isolated Node.js App modal from LXC and Docker pages, and surface GitHub sync controls on containers** _(2026-12-16 — [`4eea44db`](https://github.com/intelligentwolf/WolfStack/commit/4eea44db615d327c26fe204037aad210fdddaa32))_
 - **v25.51.0: pick fleet containers, add multiple targets and sticky sessions in proxy setup, and deploy isolated Node.js apps synced from GitHub** _(2026-12-16 — [`fd89a85b`](https://github.com/intelligentwolf/WolfStack/commit/fd89a85b732910231dd8d8451fd9df15078c6378))_
 - **v25.50.9: point Credential audit banner and rotation links to Fleet Security → Hardening** _(2026-12-16 — [`26bc4124`](https://github.com/intelligentwolf/WolfStack/commit/26bc41249a0b1670f6b56ad2070b205372ab5e3b))_
 - **v25.50.8: namespace OIDC sessions by provider and sub so SSO logins cannot collide with local accounts** _(2026-12-16 — [`039831f9`](https://github.com/intelligentwolf/WolfStack/commit/039831f90ff958eabc3731faf3dc151d56d5548f))_
