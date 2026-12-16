@@ -36,6 +36,7 @@ struct Open {
     id: String,
     line: usize,
     is_modal_root: bool,
+    is_page_view: bool,
 }
 
 /// Value of attribute `name` in the attribute text of one start tag.
@@ -157,6 +158,7 @@ fn no_modal_is_nested_inside_another_modal() {
         let class = attr(attrs, "class").unwrap_or_default();
         let role = attr(attrs, "role").unwrap_or_default();
         let modal_root = is_modal_root(&id, &class, &role);
+        let page_view = class.split_whitespace().any(|c| c == "page-view");
         modal_roots += modal_root as usize;
         if modal_root
             && let Some(outer) = stack.iter().rev().find(|o| o.is_modal_root)
@@ -165,6 +167,17 @@ fn no_modal_is_nested_inside_another_modal() {
                 "modal #{} (line {}) is inside modal #{} (line {}). A closed overlay is \
                  opacity:0, so this dialog can never be seen",
                 id, line_at(lt), outer.id, outer.line
+            ));
+        }
+        // Modals opened from multiple pages (e.g. #page-appstore, #page-lxc,
+        // #page-docker) must sit at top-level <body>, never inside a .page-view.
+        if id == "appstore-install-modal"
+            && let Some(page) = stack.iter().rev().find(|o| o.is_page_view)
+        {
+            failures.push(format!(
+                "shared modal #{} (line {}) is inside .page-view #{} (line {}). \
+                 Opening it from another page leaves it hidden under display:none",
+                id, line_at(lt), page.id, page.line
             ));
         }
 
@@ -176,7 +189,7 @@ fn no_modal_is_nested_inside_another_modal() {
             continue;
         }
         if !VOID.contains(&name.as_str()) && !self_closing {
-            stack.push(Open { name, id, line: line_at(lt), is_modal_root: modal_root });
+            stack.push(Open { name, id, line: line_at(lt), is_modal_root: modal_root, is_page_view: page_view });
         }
         i = tag_end;
     }
