@@ -19827,10 +19827,448 @@ function onConfiguratorTargetChange(value, componentName) {
     }
 }
 
+// ── Fleet Container Picker (shared by Nginx/WolfProxy configurator & WolfRouter) ──
+
+let _wsFleetCache = null;
+let _wsFleetCacheAt = 0;
+
+function wsParseContainerIps(ipStr) {
+    const raw = String(ipStr || '').trim();
+    if (!raw) return { wolfnetIp: '', primaryIp: '' };
+    let wolfnetIp = '';
+    let primaryIp = '';
+    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+    for (const part of parts) {
+        const isWn = /\(wolfnet\)/i.test(part);
+        const cleanIp = part.replace(/\(wolfnet\)/ig, '').trim().split('/')[0].trim();
+        if (!cleanIp) continue;
+        if (isWn) {
+            if (!wolfnetIp) wolfnetIp = cleanIp;
+        } else if (!primaryIp) {
+            primaryIp = cleanIp;
+        }
+    }
+    if (!wolfnetIp && parts.length === 1 && /\(wolfnet\)/i.test(raw)) {
+        wolfnetIp = primaryIp;
+    }
+    return { wolfnetIp, primaryIp };
+}
+
+function wsDetectContainerPorts(c) {
+    const appPorts = [];
+    const hostPorts = [];
+    const seenApp = new Set();
+    const seenHost = new Set();
+
+    if (Array.isArray(c.port_mappings)) {
+        for (const pm of c.port_mappings) {
+            const cp = parseInt(pm.container_port, 10);
+            const hp = parseInt(pm.host_port, 10);
+            if (cp > 0 && !seenApp.has(cp)) { seenApp.add(cp); appPorts.push(cp); }
+            if (hp > 0 && !seenHost.has(hp)) { seenHost.add(hp); hostPorts.push(hp); }
+        }
+    }
+    if (Array.isArray(c.ports)) {
+        for (const p of c.ports) {
+            const str = String(p || '');
+            const mArrow = str.match(/:(\d+)->(\d+)/);
+            if (mArrow) {
+                const hp = parseInt(mArrow[1], 10);
+                const cp = parseInt(mArrow[2], 10);
+                if (cp > 0 && !seenApp.has(cp)) { seenApp.add(cp); appPorts.push(cp); }
+                if (hp > 0 && !seenHost.has(hp)) { seenHost.add(hp); hostPorts.push(hp); }
+                continue;
+            }
+            const mBare = str.match(/(\d+)\/(?:tcp|udp)/i);
+            if (mBare) {
+                const cp = parseInt(mBare[1], 10);
+                if (cp > 0 && !seenApp.has(cp)) { seenApp.add(cp); appPorts.push(cp); }
+            }
+        }
+    }
+    const preferred = [3000, 8080, 8000, 5000, 4000, 80, 443];
+    appPorts.sort((a, b) => {
+        const ia = preferred.indexOf(a);
+        const ib = preferred.indexOf(b);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a - b;
+    });
+    return {
+        appPorts,
+        hostPorts,
+        defaultPort: appPorts[0] || 3000,
+        firstHostPort: hostPorts[0] || 0,
+    };
+}
+
+function wsResolveContainerTarget(c, lbNodeId) {
+    const { wolfnetIp, primaryIp } = wsParseContainerIps(c.ip_address);
+    const portsInfo = wsDetectContainerPorts(c);
+    const sameHost = Boolean(lbNodeId && String(c.node_id) === String(lbNodeId));
+    const nodeHost = c.node_hostname || c.node_id || 'unknown-host';
+
+    if (wolfnetIp) {
+        return {
+            address: wolfnetIp,
+            port: portsInfo.defaultPort,
+            routeKind: 'wolfnet',
+            reachable: true,
+            note: 'WolfNet overlay (routable across fleet)',
+            warning: '',
+            ports: portsInfo.appPorts,
+        };
+    }
+    if (sameHost && primaryIp) {
+        return {
+            address: primaryIp,
+            port: portsInfo.defaultPort,
+            routeKind: 'local_bridge',
+            reachable: true,
+            note: `Same-host IP on ${nodeHost}`,
+            warning: '',
+            ports: portsInfo.appPorts,
+        };
+    }
+    if (!sameHost && portsInfo.firstHostPort && c.node_address) {
+        return {
+            address: c.node_address,
+            port: portsInfo.firstHostPort,
+            routeKind: 'host_port',
+            reachable: true,
+            note: `Cross-host published port on ${nodeHost}`,
+            warning: '',
+            ports: portsInfo.hostPorts,
+        };
+    }
+    if (c.runtime === 'wolfrun' && primaryIp) {
+        return {
+            address: primaryIp,
+            port: portsInfo.defaultPort,
+            routeKind: 'wolfnet',
+            reachable: true,
+            note: 'WolfRun WolfNet Service VIP',
+            warning: '',
+            ports: portsInfo.appPorts,
+        };
+    }
+    return {
+        address: primaryIp || c.node_address || '',
+        port: portsInfo.defaultPort,
+        routeKind: 'unreachable',
+        reachable: false,
+        note: `Local bridge only on ${nodeHost}`,
+        warning: `Cross-host container "${c.name}" on ${nodeHost} has no WolfNet IP or published host port, so another host's load balancer may not reach ${primaryIp || 'it'}. Assign a WolfNet IP or publish a host port.`,
+        ports: portsInfo.appPorts,
+    };
+}
+
+async function wsFetchFleetContainers(forceRefresh) {
+    const now = Date.now();
+    if (!forceRefresh && _wsFleetCache && (now - _wsFleetCacheAt) < 15000) {
+        return _wsFleetCache;
+    }
+    const [clusterResp, wrResp] = await Promise.all([
+        fetch(apiUrl('/api/containers/cluster')),
+        fetch(apiUrl('/api/wolfrun/services')).catch(() => null),
+    ]);
+    if (handleAuthError(clusterResp)) return [];
+    const clusterJson = await clusterResp.json().catch(() => ({}));
+    const list = Array.isArray(clusterJson.containers) ? [...clusterJson.containers] : [];
+
+    if (wrResp && wrResp.ok) {
+        const wrJson = await wrResp.json().catch(() => []);
+        const svcs = Array.isArray(wrJson) ? wrJson : (wrJson.services || []);
+        for (const s of svcs) {
+            if (!s || !s.service_ip) continue;
+            list.push({
+                name: s.name || s.id,
+                runtime: 'wolfrun',
+                state: 'running',
+                ip_address: `${s.service_ip} (wolfnet)`,
+                ports: Array.isArray(s.ports) ? s.ports.map(String) : ['3000'],
+                port_mappings: [],
+                node_id: '__wolfrun__',
+                node_hostname: 'WolfRun Services (Any Node)',
+                cluster_name: s.cluster || 'WolfStack',
+                node_address: s.service_ip,
+                is_wolfrun: true,
+                wolfrun_replicas: Array.isArray(s.instances) ? s.instances.length : 1,
+            });
+        }
+    }
+    _wsFleetCache = list;
+    _wsFleetCacheAt = Date.now();
+    return list;
+}
+
+function wsOpenFleetContainerPickerModal(opts) {
+    opts = opts || {};
+    const lbNodeId = opts.lbNodeId || '';
+    const lbHostName = opts.lbHostName || 'this load balancer';
+    const onSelect = typeof opts.onSelect === 'function' ? opts.onSelect : () => {};
+    const prevFocus = document.activeElement;
+
+    const existing = document.getElementById('ws-fleet-picker-overlay');
+    if (existing) existing.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'ws-fleet-picker-overlay';
+    overlay.className = 'modal-overlay active';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.68);backdrop-filter:blur(3px);z-index:10050;display:flex;align-items:center;justify-content:center;padding:16px;';
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'ws-fp-title');
+    dialog.style.cssText = 'background:var(--bg-card,#1a1d24);border:1px solid var(--border);border-radius:12px;width:min(760px,96vw);max-height:86vh;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,0.55);color:var(--text-primary);';
+
+    dialog.innerHTML = `
+        <div style="padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+                <h3 id="ws-fp-title" style="margin:0;font-size:16px;">Pick Container(s) from Fleet</h3>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                    Grouped by cluster &amp; server. Resolves WolfNet IPs across nodes, or local bridge IPs on ${escapeHtml(lbHostName)}.
+                </div>
+            </div>
+            <button type="button" class="btn btn-sm" id="ws-fp-close-x" aria-label="Close container picker" style="padding:4px 10px;">✕</button>
+        </div>
+        <div style="padding:12px 20px;border-bottom:1px solid var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <label for="ws-fp-search" style="position:absolute;left:-9999px;">Filter fleet containers</label>
+            <input id="ws-fp-search" type="search" class="form-control" placeholder="Search container name, server, cluster, IP, or port..." style="flex:1;min-width:220px;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;white-space:nowrap;">
+                <input id="ws-fp-running-only" type="checkbox" checked> Running only
+            </label>
+            <button type="button" id="ws-fp-refresh" class="btn btn-sm">↻ Refresh</button>
+        </div>
+        <div id="ws-fp-list" style="flex:1;overflow-y:auto;padding:12px 20px;min-height:220px;">
+            <div style="color:var(--text-muted);padding:24px;text-align:center;">Loading containers across fleet...</div>
+        </div>
+        <div style="padding:12px 20px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <span id="ws-fp-count" style="font-size:12px;color:var(--text-muted);">0 selected</span>
+            <div style="display:flex;gap:8px;">
+                <button type="button" id="ws-fp-cancel" class="btn">Cancel</button>
+                <button type="button" id="ws-fp-add" class="btn btn-primary" disabled>Add Selected Targets</button>
+            </div>
+        </div>`;
+
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+
+    const searchInput = document.getElementById('ws-fp-search');
+    const runningChk = document.getElementById('ws-fp-running-only');
+    const listEl = document.getElementById('ws-fp-list');
+    const countEl = document.getElementById('ws-fp-count');
+    const addBtn = document.getElementById('ws-fp-add');
+
+    let allContainers = [];
+    const selectedMap = new Map(); // key -> resolved item
+
+    function containerKey(c) {
+        return `${c.node_id || ''}::${c.runtime || ''}::${c.name || ''}`;
+    }
+
+    function updateSelectionUi() {
+        const n = selectedMap.size;
+        if (countEl) countEl.textContent = `${n} target${n === 1 ? '' : 's'} selected`;
+        if (addBtn) {
+            addBtn.disabled = n === 0;
+            addBtn.textContent = n > 0 ? `Add ${n} Target${n === 1 ? '' : 's'}` : 'Add Selected Targets';
+        }
+    }
+
+    function renderList() {
+        const q = (searchInput ? searchInput.value : '').trim().toLowerCase();
+        const runOnly = runningChk ? runningChk.checked : true;
+
+        const filtered = allContainers.filter(c => {
+            const st = String(c.state || '').toLowerCase();
+            if (runOnly && st !== 'running') return false;
+            if (!q) return true;
+            const hay = [
+                c.name,
+                c.runtime,
+                c.node_hostname,
+                c.cluster_name,
+                c.ip_address,
+                ...(Array.isArray(c.ports) ? c.ports : []),
+            ].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+        });
+
+        if (filtered.length === 0) {
+            listEl.innerHTML = `<div style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">
+                No matching containers found across the cluster.
+            </div>`;
+            return;
+        }
+
+        // Group by Cluster -> Server Hostname
+        const groups = new Map();
+        for (const c of filtered) {
+            const grp = c.is_wolfrun
+                ? 'WolfRun Services (Cluster Virtual IPs)'
+                : `${c.cluster_name || 'WolfStack'} — ${c.node_hostname || c.node_id || 'Unknown node'}`;
+            if (!groups.has(grp)) groups.set(grp, []);
+            groups.get(grp).push(c);
+        }
+
+        let html = '';
+        for (const [grpName, items] of groups.entries()) {
+            items.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+            html += `<div style="margin-bottom:14px;">
+                <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-muted);margin-bottom:6px;padding:4px 0;border-bottom:1px solid var(--border);">${escapeHtml(grpName)} (${items.length})</div>`;
+
+            for (const c of items) {
+                const key = containerKey(c);
+                const resolved = wsResolveContainerTarget(c, lbNodeId);
+                const checked = selectedMap.has(key);
+                const isRunning = String(c.state || '').toLowerCase() === 'running';
+                const stateDot = isRunning
+                    ? '<span style="color:var(--success);font-size:10px;" title="Running">●</span>'
+                    : '<span style="color:var(--text-muted);font-size:10px;" title="Stopped">○</span>';
+                const rtBadge = c.runtime === 'docker'
+                    ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(59,130,246,0.16);color:#60a5fa;text-transform:uppercase;font-weight:600;">Docker</span>'
+                    : c.runtime === 'wolfrun'
+                    ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(168,85,247,0.18);color:#c084fc;text-transform:uppercase;font-weight:600;">WolfRun</span>'
+                    : '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(16,185,129,0.16);color:#34d399;text-transform:uppercase;font-weight:600;">LXC</span>';
+                const routeBadge = resolved.routeKind === 'wolfnet'
+                    ? `<span style="font-size:11px;color:var(--success);">✓ ${escapeHtml(resolved.address)}:${resolved.port} · WolfNet</span>`
+                    : resolved.routeKind === 'local_bridge'
+                    ? `<span style="font-size:11px;color:#60a5fa;">✓ ${escapeHtml(resolved.address)}:${resolved.port} · Local IP</span>`
+                    : resolved.routeKind === 'host_port'
+                    ? `<span style="font-size:11px;color:#60a5fa;">✓ ${escapeHtml(resolved.address)}:${resolved.port} · Host Port</span>`
+                    : `<span style="font-size:11px;color:var(--warning,#f59e0b);">⚠ Bridge IP only on remote host (no WolfNet/published port)</span>`;
+
+                html += `<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid ${checked ? 'var(--accent)' : 'var(--border)'};border-radius:8px;margin-bottom:6px;cursor:pointer;background:${checked ? 'rgba(59,130,246,0.08)' : 'transparent'};">
+                    <input type="checkbox" class="ws-fp-chk" data-key="${escapeAttr(key)}" ${checked ? 'checked' : ''}>
+                    <div style="flex:1;min-width:0;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            ${stateDot}
+                            <strong style="font-size:13px;">${escapeHtml(c.name || '')}</strong>
+                            ${rtBadge}
+                            ${routeBadge}
+                        </div>
+                        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                            IP: <code>${escapeHtml(c.ip_address || 'none')}</code>${c.ports && c.ports.length ? ' · Ports: ' + escapeHtml(c.ports.slice(0, 4).join(', ')) : ''}
+                        </div>
+                    </div>
+                </label>`;
+            }
+            html += '</div>';
+        }
+        listEl.innerHTML = html;
+
+        listEl.querySelectorAll('.ws-fp-chk').forEach(chk => {
+            chk.onchange = () => {
+                const k = chk.dataset.key;
+                const match = allContainers.find(item => containerKey(item) === k);
+                if (!match) return;
+                if (chk.checked) {
+                    const resolved = wsResolveContainerTarget(match, lbNodeId);
+                    selectedMap.set(k, {
+                        address: resolved.address,
+                        port: resolved.port,
+                        label: `${match.name} (${match.node_hostname || 'local'})`,
+                        routeKind: resolved.routeKind,
+                        reachable: resolved.reachable,
+                        warning: resolved.warning,
+                        container: match,
+                    });
+                } else {
+                    selectedMap.delete(k);
+                }
+                updateSelectionUi();
+                const rowLbl = chk.closest('label');
+                if (rowLbl) {
+                    rowLbl.style.borderColor = chk.checked ? 'var(--accent)' : 'var(--border)';
+                    rowLbl.style.background = chk.checked ? 'rgba(59,130,246,0.08)' : 'transparent';
+                }
+            };
+        });
+    }
+
+    async function load(forceRefresh) {
+        listEl.innerHTML = '<div style="color:var(--text-muted);padding:24px;text-align:center;">Loading containers across fleet...</div>';
+        try {
+            allContainers = await wsFetchFleetContainers(forceRefresh);
+            renderList();
+        } catch (e) {
+            listEl.innerHTML = `<div role="alert" style="padding:16px;color:var(--danger);font-size:13px;">Failed to load fleet containers: ${escapeHtml(e.message)}</div>`;
+        }
+    }
+
+    function close() {
+        document.removeEventListener('keydown', onKey);
+        overlay.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function') {
+            try { prevFocus.focus(); } catch (_) {}
+        }
+    }
+
+    function onKey(e) {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            close();
+        }
+    }
+
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+    document.getElementById('ws-fp-close-x').onclick = close;
+    document.getElementById('ws-fp-cancel').onclick = close;
+    document.getElementById('ws-fp-refresh').onclick = () => load(true);
+    if (searchInput) searchInput.oninput = renderList;
+    if (runningChk) runningChk.onchange = renderList;
+    addBtn.onclick = () => {
+        const chosen = Array.from(selectedMap.values());
+        close();
+        onSelect(chosen);
+    };
+
+    load(false);
+    setTimeout(() => { if (searchInput) searchInput.focus(); }, 20);
+}
+
+window.wsFetchFleetContainers = wsFetchFleetContainers;
+window.wsResolveContainerTarget = wsResolveContainerTarget;
+window.wsOpenFleetContainerPickerModal = wsOpenFleetContainerPickerModal;
+
 // ── Nginx Configurator (WolfProxy) ──
+
+let _nginxEditingName = null;
+let _nginxGeneratedDirty = false;
+
+function _nginxCurrentLbNode() {
+    if (currentConfiguratorNode && currentConfiguratorNode.id) {
+        return {
+            id: currentConfiguratorNode.id,
+            name: currentConfiguratorNode.hostname || currentConfiguratorNode.address || currentConfiguratorNode.id,
+        };
+    }
+    const self = Array.isArray(allNodes) ? allNodes.find(n => n.is_self) : null;
+    return {
+        id: self ? self.id : '',
+        name: self ? (self.hostname || 'this node') : 'this node',
+    };
+}
+
+function _nginxLbMethodLabel(m, targetsCount) {
+    switch (m) {
+        case 'ip_hash': return 'Sticky: Client IP (ip_hash)';
+        case 'cookie_hash': return 'Sticky: Cookie Hash';
+        case 'least_conn': return 'Least Connections';
+        case 'round_robin':
+            return targetsCount > 1 ? `Round Robin (${targetsCount})` : 'Direct / Round Robin';
+        default:
+            return targetsCount > 1 ? `Load Balanced (${targetsCount})` : 'Direct';
+    }
+}
 
 async function loadNginxConfigurator() {
     _configuratorMode = 'config';
+    _nginxEditingName = null;
     document.getElementById('configurator-title').textContent = 'Nginx / WolfProxy Sites';
     document.getElementById('configurator-header-actions').innerHTML = `
         <button class="btn btn-primary btn-sm" onclick="nginxNewSiteForm()">+ New Site</button>
@@ -19849,13 +20287,13 @@ async function loadNginxConfigurator() {
         const data = await resp.json();
         if (data.error) {
             body.innerHTML = `<div style="text-align:center;padding:20px;">
-                <div style="color:var(--danger); margin-bottom:12px;">${escapeHtml(data.error)}</div>
+                <div role="alert" style="color:var(--danger); margin-bottom:12px;">${escapeHtml(data.error)}</div>
             </div>`;
             return;
         }
         renderNginxSitesList(data.sites || []);
     } catch (e) {
-        body.innerHTML = `<div style="color:var(--danger);">Failed to load nginx sites: ${escapeHtml(e.message)}</div>`;
+        body.innerHTML = `<div role="alert" style="color:var(--danger);">Failed to load nginx sites: ${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -19872,8 +20310,8 @@ function renderNginxSitesList(sites) {
         return;
     }
 
-    let html = `<table class="data-table" style="width:100%;"><thead><tr>
-        <th>Site</th><th>Status</th><th style="text-align:right;">Actions</th>
+    let html = `<div style="overflow-x:auto;"><table class="data-table" style="width:100%;"><thead><tr>
+        <th>Site</th><th>Domain(s)</th><th>Forwarding / Targets</th><th>Persistence / LB</th><th>TLS</th><th>Status</th><th style="text-align:right;">Actions</th>
     </tr></thead><tbody>`;
 
     for (const site of sites) {
@@ -19881,22 +20319,48 @@ function renderNginxSitesList(sites) {
             ? '<span style="color:var(--success);">● Enabled</span>'
             : '<span style="color:var(--text-muted);">○ Disabled</span>';
         const toggleBtn = site.enabled
-            ? `<button class="btn btn-sm" onclick="nginxToggleSite('${escapeHtml(site.name)}', false)">Disable</button>`
-            : `<button class="btn btn-success btn-sm" onclick="nginxToggleSite('${escapeHtml(site.name)}', true)">Enable</button>`;
+            ? `<button class="btn btn-sm" onclick="nginxToggleSite('${escapeAttr(site.name)}', false)">Disable</button>`
+            : `<button class="btn btn-success btn-sm" onclick="nginxToggleSite('${escapeAttr(site.name)}', true)">Enable</button>`;
+
+        const domains = Array.isArray(site.server_names) && site.server_names.length
+            ? escapeHtml(site.server_names.slice(0, 3).join(', ')) + (site.server_names.length > 3 ? ` +${site.server_names.length - 3}` : '')
+            : '<span style="color:var(--text-muted);">—</span>';
+
+        const targets = Array.isArray(site.targets_summary) && site.targets_summary.length
+            ? site.targets_summary.slice(0, 3).map(t => `<code style="font-size:11px;display:inline-block;margin:1px 2px;padding:1px 5px;background:var(--bg-tertiary);border-radius:4px;">${escapeHtml(t)}</code>`).join('') +
+              (site.targets_summary.length > 3 ? `<span style="font-size:11px;color:var(--text-muted);"> +${site.targets_summary.length - 3} more</span>` : '')
+            : '<span style="color:var(--text-muted);">—</span>';
+
+        const targetsCount = Array.isArray(site.targets_summary) ? site.targets_summary.length : 0;
+        const lbBadge = site.lb_method
+            ? `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(59,130,246,0.14);color:#60a5fa;white-space:nowrap;">${escapeHtml(_nginxLbMethodLabel(site.lb_method, targetsCount))}</span>`
+            : `<span style="font-size:11px;color:var(--text-muted);">${targetsCount > 1 ? targetsCount + ' targets' : '—'}</span>`;
+
+        const tlsBadge = site.ssl
+            ? '<span style="color:var(--success);font-size:12px;">HTTPS</span>'
+            : '<span style="color:var(--text-muted);font-size:12px;">HTTP</span>';
+
+        const standaloneNote = site.standalone_enabled_file
+            ? '<div style="font-size:10px;color:var(--warning,#f59e0b);margin-top:2px;" title="Regular file in sites-enabled (not a symlink)">standalone sites-enabled</div>'
+            : '';
 
         html += `<tr>
-            <td><code style="font-size:13px;">${escapeHtml(site.name)}</code></td>
+            <td><code style="font-size:13px;">${escapeHtml(site.name)}</code>${standaloneNote}</td>
+            <td style="font-size:12px;">${domains}</td>
+            <td style="max-width:260px;">${targets}</td>
+            <td>${lbBadge}</td>
+            <td>${tlsBadge}</td>
             <td>${statusBadge}</td>
             <td style="text-align:right;">
                 <div style="display:flex; gap:6px; justify-content:flex-end;">
                     ${toggleBtn}
-                    <button class="btn btn-sm" onclick="nginxEditSite('${escapeHtml(site.name)}')">Edit</button>
-                    <button class="btn btn-danger btn-sm" onclick="nginxDeleteSite('${escapeHtml(site.name)}')">Delete</button>
+                    <button class="btn btn-sm" onclick="nginxEditSite('${escapeAttr(site.name)}')">Edit</button>
+                    <button class="btn btn-danger btn-sm" onclick="nginxDeleteSite('${escapeAttr(site.name)}')">Delete</button>
                 </div>
             </td>
         </tr>`;
     }
-    html += '</tbody></table>';
+    html += '</tbody></table></div>';
     body.innerHTML = html;
 }
 
@@ -19934,6 +20398,459 @@ async function nginxToggleSite(name, enable) {
     }
 }
 
+function nginxAddUpstreamRow(u) {
+    const list = document.getElementById('nginx-upstreams-list');
+    if (!list) return;
+    u = u || {};
+    const row = document.createElement('div');
+    row.className = 'nginx-upstream-row';
+    row.style.cssText = 'padding:10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:var(--bg-secondary,rgba(255,255,255,0.02));';
+    const warnHtml = u.warning
+        ? `<div role="alert" style="margin-bottom:6px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:var(--warning,#f59e0b);font-size:11px;">${escapeHtml(u.warning)}</div>`
+        : '';
+    const chipHtml = u.label
+        ? `<div style="font-size:11px;color:var(--accent-light);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+               <span>Container: <strong>${escapeHtml(u.label)}</strong></span>
+               <input type="hidden" class="ng-up-label" value="${escapeAttr(u.label)}">
+           </div>`
+        : '<input type="hidden" class="ng-up-label" value="">';
+
+    row.innerHTML = `
+        ${chipHtml}
+        ${warnHtml}
+        <div style="display:grid;grid-template-columns:2fr 88px 72px 104px 82px 88px auto;gap:8px;align-items:end;">
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;">Target IP / Hostname</label>
+                <input type="text" class="form-control ng-up-addr" value="${escapeAttr(u.address || '')}" placeholder="10.10.10.55" style="font-size:12px;">
+            </div>
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;">Port</label>
+                <input type="number" class="form-control ng-up-port" min="1" max="65535" value="${u.port || 3000}" style="font-size:12px;">
+            </div>
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;">Weight</label>
+                <input type="number" class="form-control ng-up-weight" min="1" max="100" value="${u.weight || 1}" style="font-size:12px;">
+            </div>
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;">Role</label>
+                <select class="form-control ng-up-backup" style="font-size:12px;">
+                    <option value="0" ${!u.backup ? 'selected' : ''}>Active</option>
+                    <option value="1" ${u.backup ? 'selected' : ''}>Backup</option>
+                </select>
+            </div>
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;" title="Failed attempts before marking target down">Max Fails</label>
+                <input type="number" class="form-control ng-up-maxfails" min="0" max="50" value="${u.max_fails != null ? u.max_fails : 3}" style="font-size:12px;">
+            </div>
+            <div>
+                <label style="display:block;font-size:11px;color:var(--text-muted);margin-bottom:2px;" title="Cooldown seconds after max_fails">Fail Secs</label>
+                <input type="number" class="form-control ng-up-failtimeout" min="1" max="600" value="${u.fail_timeout_secs != null ? u.fail_timeout_secs : 30}" style="font-size:12px;">
+            </div>
+            <div>
+                <button type="button" class="btn btn-danger btn-sm ng-up-remove" aria-label="Remove target" title="Remove target" style="padding:6px 10px;">✕</button>
+            </div>
+        </div>`;
+
+    row.querySelector('.ng-up-remove').onclick = () => {
+        row.remove();
+        nginxRefreshLbHints();
+    };
+    list.appendChild(row);
+    nginxRefreshLbHints();
+}
+
+function nginxRefreshLbHints() {
+    const rows = document.querySelectorAll('#nginx-upstreams-list .nginx-upstream-row');
+    const lbHint = document.getElementById('nginx-lb-method-hint');
+    const sel = document.getElementById('nginx-lb-method');
+    const cookieWrap = document.getElementById('nginx-sticky-cookie-wrap');
+    if (cookieWrap && sel) {
+        cookieWrap.style.display = sel.value === 'cookie_hash' ? '' : 'none';
+    }
+    if (lbHint && sel) {
+        const val = sel.value;
+        if (val === 'ip_hash') {
+            lbHint.textContent = `Pins each client IP to one backend (${rows.length} target${rows.length === 1 ? '' : 's'}). Works natively in both WolfProxy and stock Nginx.`;
+        } else if (val === 'cookie_hash') {
+            lbHint.textContent = 'Uses standard Nginx `map` + consistent cookie hash (falls back to client IP before first cookie). Requires stock Nginx — WolfProxy falls back to round-robin.';
+        } else if (val === 'least_conn') {
+            lbHint.textContent = 'Sends each new request to whichever healthy backend currently has the fewest active connections.';
+        } else {
+            lbHint.textContent = rows.length > 1
+                ? 'Distributes requests sequentially across healthy targets according to weight.'
+                : 'Add 2+ containers above for load balancing and automatic failover.';
+        }
+    }
+}
+
+function nginxOpenContainerPicker() {
+    const lb = _nginxCurrentLbNode();
+    wsOpenFleetContainerPickerModal({
+        lbNodeId: lb.id,
+        lbHostName: lb.name,
+        onSelect: (chosen) => {
+            // Remove empty single placeholder row if the user hasn't typed anything yet.
+            const rows = document.querySelectorAll('#nginx-upstreams-list .nginx-upstream-row');
+            if (rows.length === 1) {
+                const firstAddr = rows[0].querySelector('.ng-up-addr');
+                if (firstAddr && !firstAddr.value.trim()) {
+                    rows[0].remove();
+                }
+            }
+            for (const item of chosen) {
+                nginxAddUpstreamRow({
+                    address: item.address,
+                    port: item.port || 3000,
+                    weight: 1,
+                    backup: false,
+                    max_fails: 3,
+                    fail_timeout_secs: 30,
+                    label: item.label,
+                    warning: item.warning,
+                });
+            }
+            _nginxGeneratedDirty = false;
+        },
+    });
+}
+
+function nginxToggleSiteMode() {
+    const mode = document.querySelector('input[name="nginx-site-mode"]:checked')?.value || 'proxy';
+    const proxyBox = document.getElementById('nginx-proxy-mode-box');
+    const staticBox = document.getElementById('nginx-static-mode-box');
+    if (proxyBox) proxyBox.style.display = mode === 'proxy' ? '' : 'none';
+    if (staticBox) staticBox.style.display = mode === 'static' ? '' : 'none';
+}
+
+function nginxSwitchEditorTab(tab) {
+    const visPane = document.getElementById('nginx-visual-pane');
+    const rawPane = document.getElementById('nginx-raw-pane');
+    const visBtn = document.getElementById('nginx-tab-visual');
+    const rawBtn = document.getElementById('nginx-tab-raw');
+    if (visPane) visPane.style.display = tab === 'visual' ? '' : 'none';
+    if (rawPane) rawPane.style.display = tab === 'raw' ? '' : 'none';
+    if (visBtn) visBtn.className = tab === 'visual' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+    if (rawBtn) rawBtn.className = tab === 'raw' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+}
+
+function nginxCollectBuilderParams() {
+    const serverNameEl = document.getElementById('nginx-server-name');
+    const serverNameErr = document.getElementById('nginx-server-name-err');
+    const serverName = serverNameEl ? serverNameEl.value.trim() : '';
+
+    if (serverNameEl && serverNameErr) {
+        if (!serverName) {
+            serverNameEl.setAttribute('aria-invalid', 'true');
+            serverNameErr.textContent = 'Enter a domain or server_name (e.g. app.example.com).';
+            serverNameErr.style.display = 'block';
+            try { serverNameEl.focus(); } catch (_) {}
+            return null;
+        }
+        serverNameEl.removeAttribute('aria-invalid');
+        serverNameErr.style.display = 'none';
+    }
+
+    const mode = document.querySelector('input[name="nginx-site-mode"]:checked')?.value || 'proxy';
+    const listenPort = parseInt((document.getElementById('nginx-listen-port') || {}).value, 10) || 80;
+    const ssl = !!document.getElementById('nginx-ssl-toggle')?.checked;
+    const sslCert = document.getElementById('nginx-ssl-cert')?.value.trim() || null;
+    const sslKey = document.getElementById('nginx-ssl-key')?.value.trim() || null;
+
+    if (mode === 'static') {
+        const root = document.getElementById('nginx-root')?.value.trim() || '';
+        if (!root) {
+            showToast('Document Root path is required for Static sites', 'error');
+            return null;
+        }
+        return {
+            server_name: serverName,
+            listen_port: listenPort,
+            ssl,
+            ssl_cert: sslCert,
+            ssl_key: sslKey,
+            proxy_pass: null,
+            root,
+            upstreams: [],
+            backend_scheme: 'http',
+            lb_method: 'round_robin',
+            sticky_cookie_name: null,
+            websocket: true,
+            keepalive: 32,
+        };
+    }
+
+    const upstreams = [];
+    document.querySelectorAll('#nginx-upstreams-list .nginx-upstream-row').forEach(row => {
+        const address = row.querySelector('.ng-up-addr')?.value.trim() || '';
+        if (!address) return;
+        const port = parseInt(row.querySelector('.ng-up-port')?.value, 10) || 3000;
+        const weight = parseInt(row.querySelector('.ng-up-weight')?.value, 10) || 1;
+        const backup = row.querySelector('.ng-up-backup')?.value === '1';
+        const max_fails = parseInt(row.querySelector('.ng-up-maxfails')?.value, 10);
+        const fail_timeout_secs = parseInt(row.querySelector('.ng-up-failtimeout')?.value, 10);
+        const label = row.querySelector('.ng-up-label')?.value.trim() || null;
+        upstreams.push({
+            address,
+            port,
+            weight,
+            max_fails: Number.isFinite(max_fails) ? max_fails : 3,
+            fail_timeout_secs: Number.isFinite(fail_timeout_secs) ? fail_timeout_secs : 30,
+            backup,
+            label,
+        });
+    });
+
+    if (upstreams.length === 0) {
+        showToast('Add at least one target container or IP address before saving', 'error');
+        return null;
+    }
+
+    const lbMethod = document.getElementById('nginx-lb-method')?.value || 'round_robin';
+    const stickyCookie = lbMethod === 'cookie_hash'
+        ? (document.getElementById('nginx-sticky-cookie')?.value.trim() || 'connect.sid')
+        : null;
+    const websocket = !!document.getElementById('nginx-ws-toggle')?.checked;
+    const keepaliveRaw = parseInt(document.getElementById('nginx-keepalive')?.value, 10);
+
+    return {
+        server_name: serverName,
+        listen_port: listenPort,
+        ssl,
+        ssl_cert: sslCert,
+        ssl_key: sslKey,
+        proxy_pass: null,
+        root: null,
+        upstreams,
+        backend_scheme: document.getElementById('nginx-backend-scheme')?.value || 'http',
+        lb_method: lbMethod,
+        sticky_cookie_name: stickyCookie,
+        websocket,
+        keepalive: Number.isFinite(keepaliveRaw) && keepaliveRaw >= 0 ? keepaliveRaw : 32,
+    };
+}
+
+function _nginxShowApplyError(msg) {
+    const errBox = document.getElementById('nginx-apply-error');
+    if (errBox) {
+        errBox.textContent = msg;
+        errBox.style.display = 'block';
+    } else {
+        showToast(msg, 'error', 0);
+    }
+}
+
+function _nginxClearApplyError() {
+    const errBox = document.getElementById('nginx-apply-error');
+    if (errBox) {
+        errBox.textContent = '';
+        errBox.style.display = 'none';
+    }
+}
+
+function nginxRenderSiteEditorForm(opts) {
+    opts = opts || {};
+    const isEdit = !!opts.editName;
+    const params = opts.params || null;
+    const rawContent = opts.rawContent || '';
+    const isMultiVhost = !!opts.isMultiVhost;
+    const standaloneFile = !!opts.standaloneFile;
+    _nginxEditingName = opts.editName || null;
+    _nginxGeneratedDirty = false;
+
+    const mode = (params && !params.upstreams?.length && !params.proxy_pass && params.root) ? 'static' : 'proxy';
+    const lbMethod = params?.lb_method || 'round_robin';
+    const wsChecked = params ? params.websocket !== false : true;
+    const keepaliveVal = params && params.keepalive != null ? params.keepalive : 32;
+    const backendScheme = params?.backend_scheme || 'http';
+
+    const body = document.getElementById('configurator-body');
+    const heading = isEdit ? `Editing Site: ${opts.editName}` : 'Create Load-Balanced Forwarder / Site';
+
+    const tabsHtml = isEdit ? `
+        <div style="display:flex;gap:8px;margin-bottom:14px;align-items:center;flex-wrap:wrap;">
+            <button type="button" id="nginx-tab-visual" class="btn btn-sm ${!isMultiVhost && params ? 'btn-primary' : ''}" onclick="nginxSwitchEditorTab('visual')">Visual Forwarder Builder</button>
+            <button type="button" id="nginx-tab-raw" class="btn btn-sm ${isMultiVhost || !params ? 'btn-primary' : ''}" onclick="nginxSwitchEditorTab('raw')">Raw Nginx Config</button>
+            ${standaloneFile ? '<span style="font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(245,158,11,0.14);color:var(--warning,#f59e0b);">Standalone sites-enabled file (edits apply directly)</span>' : ''}
+        </div>` : '';
+
+    const multiNotice = isMultiVhost
+        ? `<div role="status" style="margin-bottom:14px;padding:10px 12px;border-radius:8px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.3);font-size:12px;line-height:1.5;">
+               This file contains multiple <code>server {}</code> blocks (${opts.serverBlockCount || 'several'}). Opened in <strong>Raw Nginx Config</strong> so existing sites in the file are never overwritten. Tip: use <strong>+ New Site</strong> to put new client domains into separate files.
+           </div>`
+        : (!params && isEdit)
+        ? `<div role="status" style="margin-bottom:14px;padding:10px 12px;border-radius:8px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.3);font-size:12px;">
+               Custom directives detected — opened in <strong>Raw Nginx Config</strong>.
+           </div>`
+        : '';
+
+    const builderHtml = `
+        <div id="nginx-visual-pane" style="${(isEdit && (isMultiVhost || !params)) ? 'display:none;' : ''}">
+            ${isMultiVhost ? `<div role="alert" style="margin-bottom:14px;padding:10px 12px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);font-size:12px;">Saving from the Visual Builder on a multi-vhost file would replace sibling server blocks. Please edit in the <strong>Raw Nginx Config</strong> tab, or create a dedicated site via <strong>+ New Site</strong>.</div>` : ''}
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px; max-width:860px;">
+                <div class="form-group" style="grid-column:span 2;">
+                    <label for="nginx-cert-picker" style="font-weight:600; margin-bottom:4px; display:block;">Use installed certificate <span style="color:var(--text-muted);font-weight:normal;font-size:12px;">— optional</span></label>
+                    <select class="form-control" id="nginx-cert-picker" onchange="nginxApplyCertPick()">
+                        <option value="">— don't auto-fill (enter paths manually below) —</option>
+                    </select>
+                    <small style="color:var(--text-muted);">Pick a Let's Encrypt cert from <code>/etc/letsencrypt/live/</code> to auto-fill TLS paths and switch HTTPS on.</small>
+                    <div id="nginx-cert-picker-hint"></div>
+                </div>
+                <div class="form-group" id="nginx-subdomain-row" style="grid-column:span 2; display:none;">
+                    <label for="nginx-subdomain" style="font-weight:600; margin-bottom:4px; display:block;">Subdomain</label>
+                    <div style="display:flex; align-items:stretch; gap:0;">
+                        <input type="text" class="form-control" id="nginx-subdomain" placeholder="myhost" oninput="nginxSyncServerNameFromSubdomain()" style="border-radius:6px 0 0 6px;">
+                        <span id="nginx-subdomain-suffix" style="padding:8px 12px;background:var(--bg-tertiary);border:1px solid var(--border);border-left:none;border-radius:0 6px 6px 0;color:var(--text-muted);font-size:13px;display:flex;align-items:center;font-family:monospace;"></span>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="nginx-server-name" style="font-weight:600; margin-bottom:4px; display:block;">Server Name (Domain)</label>
+                    <input type="text" class="form-control" id="nginx-server-name" placeholder="client.example.com" value="${escapeAttr(params?.server_name || '')}" aria-describedby="nginx-server-name-err">
+                    <div id="nginx-server-name-err" role="alert" style="display:none;color:var(--danger);font-size:11px;margin-top:4px;"></div>
+                </div>
+                <div class="form-group">
+                    <label for="nginx-listen-port" style="font-weight:600; margin-bottom:4px; display:block;">Listen Port</label>
+                    <input type="number" class="form-control" id="nginx-listen-port" value="${params?.listen_port || 80}" style="width:130px;">
+                    <small style="color:var(--text-muted);">80 for HTTP, 443 for HTTPS</small>
+                </div>
+                <div class="form-group" style="grid-column:span 2;">
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                        <input type="checkbox" id="nginx-ssl-toggle" ${params?.ssl ? 'checked' : ''} onchange="document.getElementById('nginx-ssl-fields').style.display = this.checked ? '' : 'none'">
+                        <span style="font-weight:600;">Enable SSL/HTTPS</span>
+                    </label>
+                </div>
+                <div id="nginx-ssl-fields" style="${params?.ssl ? '' : 'display:none;'} grid-column:span 2;">
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px;">
+                        <div class="form-group">
+                            <label for="nginx-ssl-cert" style="font-weight:600; margin-bottom:4px; display:block;">SSL Certificate Path</label>
+                            <input type="text" class="form-control" id="nginx-ssl-cert" value="${escapeAttr(params?.ssl_cert || '')}" placeholder="/etc/letsencrypt/live/example.com/fullchain.pem">
+                        </div>
+                        <div class="form-group">
+                            <label for="nginx-ssl-key" style="font-weight:600; margin-bottom:4px; display:block;">SSL Key Path</label>
+                            <input type="text" class="form-control" id="nginx-ssl-key" value="${escapeAttr(params?.ssl_key || '')}" placeholder="/etc/letsencrypt/live/example.com/privkey.pem">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-group" style="grid-column:span 2;margin-top:4px;">
+                    <span style="font-weight:600;display:block;margin-bottom:6px;">Forwarding Mode</span>
+                    <div style="display:flex;gap:18px;flex-wrap:wrap;">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+                            <input type="radio" name="nginx-site-mode" value="proxy" ${mode === 'proxy' ? 'checked' : ''} onchange="nginxToggleSiteMode()">
+                            <span>Forward to Container(s) / Upstream Pool</span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+                            <input type="radio" name="nginx-site-mode" value="static" ${mode === 'static' ? 'checked' : ''} onchange="nginxToggleSiteMode()">
+                            <span>Serve Static Files (<code>root</code>)</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div id="nginx-proxy-mode-box" style="grid-column:span 2;${mode === 'proxy' ? '' : 'display:none;'}">
+                    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+                        <span style="font-weight:600;font-size:13px;">Backend Targets Pool</span>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-primary btn-sm" onclick="nginxOpenContainerPicker()">+ Pick Container(s) from Fleet</button>
+                            <button type="button" class="btn btn-sm" onclick="nginxAddUpstreamRow({})">+ Custom IP / Host</button>
+                        </div>
+                    </div>
+                    <div id="nginx-upstreams-list"></div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr 140px;gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+                        <div class="form-group">
+                            <label for="nginx-lb-method" style="font-weight:600;margin-bottom:4px;display:block;">Load Balancing &amp; Session Persistence</label>
+                            <select id="nginx-lb-method" class="form-control" onchange="nginxRefreshLbHints()">
+                                <option value="ip_hash" ${lbMethod === 'ip_hash' ? 'selected' : ''}>Session Persistence — Client IP (ip_hash)</option>
+                                <option value="round_robin" ${lbMethod === 'round_robin' ? 'selected' : ''}>Round Robin (weighted)</option>
+                                <option value="least_conn" ${lbMethod === 'least_conn' ? 'selected' : ''}>Least Connections</option>
+                                <option value="cookie_hash" ${lbMethod === 'cookie_hash' ? 'selected' : ''}>Session Persistence — Cookie Hash (Nginx)</option>
+                            </select>
+                            <small id="nginx-lb-method-hint" style="color:var(--text-muted);display:block;margin-top:4px;"></small>
+                        </div>
+                        <div class="form-group">
+                            <label for="nginx-backend-scheme" style="font-weight:600;margin-bottom:4px;display:block;">Backend Protocol</label>
+                            <select id="nginx-backend-scheme" class="form-control">
+                                <option value="http" ${backendScheme === 'http' ? 'selected' : ''}>HTTP (standard inside WolfNet)</option>
+                                <option value="https" ${backendScheme === 'https' ? 'selected' : ''}>HTTPS</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="nginx-keepalive" style="font-weight:600;margin-bottom:4px;display:block;">Keepalive</label>
+                            <input type="number" id="nginx-keepalive" class="form-control" min="0" max="512" value="${keepaliveVal}">
+                        </div>
+                    </div>
+
+                    <div id="nginx-sticky-cookie-wrap" style="margin-top:8px;${lbMethod === 'cookie_hash' ? '' : 'display:none;'}">
+                        <label for="nginx-sticky-cookie" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">Session Cookie Name</label>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <input type="text" id="nginx-sticky-cookie" class="form-control" style="max-width:260px;" value="${escapeAttr(params?.sticky_cookie_name || 'connect.sid')}" placeholder="connect.sid">
+                            <button type="button" class="btn btn-sm" onclick="document.getElementById('nginx-sticky-cookie').value='connect.sid'">connect.sid</button>
+                            <button type="button" class="btn btn-sm" onclick="document.getElementById('nginx-sticky-cookie').value='next-auth.session-token'">next-auth.session-token</button>
+                            <button type="button" class="btn btn-sm" onclick="document.getElementById('nginx-sticky-cookie').value='PHPSESSID'">PHPSESSID</button>
+                        </div>
+                    </div>
+
+                    <div style="margin-top:8px;">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+                            <input type="checkbox" id="nginx-ws-toggle" ${wsChecked ? 'checked' : ''}>
+                            <span>WebSocket Support (Socket.IO / Vite / HMR / Real-time apps)</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div id="nginx-static-mode-box" class="form-group" style="grid-column:span 2;${mode === 'static' ? '' : 'display:none;'}">
+                    <label for="nginx-root" style="font-weight:600; margin-bottom:4px; display:block;">Document Root (for static sites)</label>
+                    <input type="text" class="form-control" id="nginx-root" value="${escapeAttr(params?.root || '')}" placeholder="/var/www/html">
+                </div>
+            </div>
+
+            <div id="nginx-apply-error" role="alert" aria-live="assertive" style="display:none;margin-top:14px;padding:10px 12px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;font-size:12px;white-space:pre-wrap;font-family:monospace;"></div>
+
+            <div style="display:flex; gap:8px; margin-top:16px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary" ${isMultiVhost ? 'disabled' : ''} onclick="nginxApplyFromBuilder(true)">Save, Enable &amp; Reload</button>
+                <button type="button" class="btn" ${isMultiVhost ? 'disabled' : ''} onclick="nginxApplyFromBuilder(false)">Save Draft (No Reload)</button>
+                <button type="button" class="btn" onclick="nginxGenerateAndPreview()">Preview Generated Config</button>
+                <button type="button" class="btn" onclick="loadNginxConfigurator()">Cancel</button>
+            </div>
+            <div id="nginx-preview-section" style="display:none; margin-top:16px;">
+                <label for="nginx-generated-config" style="display:block;font-weight:600;margin-bottom:4px;">Generated Configuration Preview</label>
+                <textarea id="nginx-generated-config" class="config-editor" spellcheck="false" style="min-height:240px;" oninput="_nginxGeneratedDirty=true"></textarea>
+            </div>
+        </div>
+        <div id="nginx-raw-pane" style="${(isEdit && (isMultiVhost || !params)) ? '' : 'display:none;'}">
+            <label for="nginx-site-editor" style="display:block;font-weight:600;margin-bottom:6px;">Raw Nginx / WolfProxy Config</label>
+            <textarea id="nginx-site-editor" class="config-editor" spellcheck="false" style="min-height:340px;">${escapeHtml(rawContent)}</textarea>
+            <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary" onclick="nginxSaveSite('${escapeAttr(opts.editName || '')}', true)">Save, Test &amp; Reload</button>
+                <button type="button" class="btn" onclick="nginxSaveSite('${escapeAttr(opts.editName || '')}', false)">Save Without Reload</button>
+                <button type="button" class="btn" onclick="loadNginxConfigurator()">Cancel</button>
+            </div>
+        </div>
+    `;
+
+    body.innerHTML = `
+        <div style="margin-bottom:12px; display:flex; align-items:center; gap:12px;">
+            <button type="button" class="btn btn-sm" onclick="loadNginxConfigurator()">← Back</button>
+            <h4 style="margin:0;">${escapeHtml(heading)}</h4>
+        </div>
+        ${tabsHtml}
+        ${multiNotice}
+        ${builderHtml}
+    `;
+
+    if (params && Array.isArray(params.upstreams) && params.upstreams.length > 0) {
+        for (const u of params.upstreams) {
+            nginxAddUpstreamRow(u);
+        }
+    } else if (params && params.proxy_pass) {
+        nginxAddUpstreamRow({ address: params.proxy_pass, port: 3000, weight: 1, backup: false });
+    } else {
+        nginxAddUpstreamRow({ address: '', port: 3000, weight: 1, backup: false });
+    }
+
+    nginxRefreshLbHints();
+    nginxLoadAvailableCerts();
+}
+
 async function nginxEditSite(name) {
     const body = document.getElementById('configurator-body');
     body.innerHTML = renderBlockSkeleton({lines:3});
@@ -19943,38 +20860,41 @@ async function nginxEditSite(name) {
         const data = await resp.json();
         if (data.error) { showToast(data.error, 'error'); loadNginxConfigurator(); return; }
 
-        body.innerHTML = `
-            <div style="margin-bottom:12px; display:flex; align-items:center; gap:12px;">
-                <button class="btn btn-sm" onclick="loadNginxConfigurator()">← Back</button>
-                <h4 style="margin:0;">Editing: ${escapeHtml(name)}</h4>
-            </div>
-            <textarea id="nginx-site-editor" class="config-editor" spellcheck="false" style="min-height:300px;">${escapeHtml(data.content || '')}</textarea>
-            <div style="display:flex; gap:8px; margin-top:12px;">
-                <button class="btn btn-primary" onclick="nginxSaveSite('${escapeHtml(name)}')">Save</button>
-                <button class="btn" onclick="loadNginxConfigurator()">Cancel</button>
-            </div>`;
+        nginxRenderSiteEditorForm({
+            editName: name,
+            rawContent: data.content || '',
+            params: data.params || null,
+            isMultiVhost: !!data.is_multi_vhost,
+            standaloneFile: !!data.standalone_enabled_file,
+            serverBlockCount: data.server_block_count || 0,
+        });
     } catch (e) {
         showToast('Failed to load site: ' + e.message, 'error');
         loadNginxConfigurator();
     }
 }
 
-async function nginxSaveSite(name) {
+async function nginxSaveSite(name, testAndReload) {
     const content = document.getElementById('nginx-site-editor').value;
+    _nginxClearApplyError();
     try {
-        const resp = await fetch(configuratorApiUrl(`/api/configurator/nginx/sites/${encodeURIComponent(name)}`), {
-            method: 'PUT',
+        const url = testAndReload
+            ? configuratorApiUrl('/api/configurator/nginx/sites/apply')
+            : configuratorApiUrl(`/api/configurator/nginx/sites/${encodeURIComponent(name)}`);
+        const resp = await fetch(url, {
+            method: testAndReload ? 'POST' : 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content })
+            body: JSON.stringify(testAndReload ? { name, content, enable: true, reload: true } : { content }),
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
             showToast(data.message || 'Site saved', 'success');
+            if (testAndReload) loadNginxConfigurator();
         } else {
-            showToast(data.error || 'Save failed', 'error');
+            showToast(data.error || 'Save failed', 'error', 0);
         }
     } catch (e) {
-        showToast('Failed: ' + e.message, 'error');
+        showToast('Failed: ' + e.message, 'error', 0);
     }
 }
 
@@ -19996,87 +20916,7 @@ async function nginxDeleteSite(name) {
 }
 
 function nginxNewSiteForm() {
-    const body = document.getElementById('configurator-body');
-    body.innerHTML = `
-        <div style="margin-bottom:12px; display:flex; align-items:center; gap:12px;">
-            <button class="btn btn-sm" onclick="loadNginxConfigurator()">← Back</button>
-            <h4 style="margin:0;">Create New Nginx Site</h4>
-        </div>
-        <p style="color:var(--text-muted); font-size:12px; margin-bottom:16px;">Create a new nginx server block. Fill in the details below and click Generate to preview the configuration before saving.</p>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; max-width:700px;">
-            <div class="form-group" style="grid-column:span 2;">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Use installed certificate <span style="color:var(--text-muted);font-weight:normal;font-size:12px;">— optional</span></label>
-                <select class="form-control" id="nginx-cert-picker" onchange="nginxApplyCertPick()">
-                    <option value="">— don't auto-fill (enter paths manually below) —</option>
-                </select>
-                <small style="color:var(--text-muted);">Pick a Let's Encrypt cert from <code>/etc/letsencrypt/live/</code> to auto-fill the cert paths and switch HTTPS on. Wildcards reveal a subdomain field so one cert can serve every host in the zone.</small>
-                <div id="nginx-cert-picker-hint"></div>
-            </div>
-            <div class="form-group" id="nginx-subdomain-row" style="grid-column:span 2; display:none;">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Subdomain</label>
-                <div style="display:flex; align-items:stretch; gap:0;">
-                    <input type="text" class="form-control" id="nginx-subdomain" placeholder="myhost" oninput="nginxSyncServerNameFromSubdomain()" style="border-radius:6px 0 0 6px;">
-                    <span id="nginx-subdomain-suffix" style="padding:8px 12px;background:var(--bg-tertiary);border:1px solid var(--border);border-left:none;border-radius:0 6px 6px 0;color:var(--text-muted);font-size:13px;display:flex;align-items:center;font-family:monospace;"></span>
-                </div>
-                <small style="color:var(--text-muted);">Final hostname shown above. Leave blank to use the zone apex (e.g. just <code>wolf.uk.com</code>).</small>
-            </div>
-            <div class="form-group">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Server Name</label>
-                <input type="text" class="form-control" id="nginx-server-name" placeholder="example.com">
-                <small style="color:var(--text-muted);">The domain name this site responds to (e.g. example.com or app.example.com)</small>
-            </div>
-            <div class="form-group">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Listen Port</label>
-                <input type="number" class="form-control" id="nginx-listen-port" value="80" style="width:120px;">
-                <small style="color:var(--text-muted);">Port to listen on — 80 for HTTP, 443 for HTTPS</small>
-            </div>
-            <div class="form-group" style="grid-column:span 2;">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Proxy Pass (upstream URL)</label>
-                <input type="text" class="form-control" id="nginx-proxy-pass" placeholder="http://localhost:3000">
-                <small style="color:var(--text-muted);">Forward requests to a backend application (e.g. http://localhost:3000). Leave empty if serving static files directly</small>
-            </div>
-            <div class="form-group" style="grid-column:span 2;">
-                <label style="font-weight:600; margin-bottom:4px; display:block;">Document Root (for static sites)</label>
-                <input type="text" class="form-control" id="nginx-root" placeholder="/var/www/html">
-                <small style="color:var(--text-muted);">Directory containing your website files. Only used when Proxy Pass is empty</small>
-            </div>
-            <div class="form-group" style="grid-column:span 2;">
-                <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                    <input type="checkbox" id="nginx-ssl-toggle" onchange="document.getElementById('nginx-ssl-fields').style.display = this.checked ? '' : 'none'">
-                    <span style="font-weight:600;">Enable SSL/HTTPS</span>
-                </label>
-                <small style="color:var(--text-muted);">Enables HTTPS with TLS encryption. Requires an SSL certificate — use Certbot (Let's Encrypt) for free certificates</small>
-            </div>
-            <div id="nginx-ssl-fields" style="display:none; grid-column:span 2;">
-                <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px;">
-                    <div class="form-group">
-                        <label style="font-weight:600; margin-bottom:4px; display:block;">SSL Certificate Path</label>
-                        <input type="text" class="form-control" id="nginx-ssl-cert" placeholder="/etc/letsencrypt/live/example.com/fullchain.pem">
-                        <small style="color:var(--text-muted);">Full path to your SSL certificate file (fullchain.pem for Let's Encrypt)</small>
-                    </div>
-                    <div class="form-group">
-                        <label style="font-weight:600; margin-bottom:4px; display:block;">SSL Key Path</label>
-                        <input type="text" class="form-control" id="nginx-ssl-key" placeholder="/etc/letsencrypt/live/example.com/privkey.pem">
-                        <small style="color:var(--text-muted);">Full path to your SSL private key file (privkey.pem for Let's Encrypt)</small>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div style="display:flex; gap:8px; margin-top:16px;">
-            <button class="btn btn-primary" onclick="nginxGenerateAndPreview()">Generate Config</button>
-            <button class="btn" onclick="loadNginxConfigurator()">Cancel</button>
-        </div>
-        <div id="nginx-preview-section" style="display:none; margin-top:20px;">
-            <h4 style="margin-bottom:4px;">Generated Configuration</h4>
-            <p style="color:var(--text-muted); font-size:12px; margin-bottom:8px;">Review the generated nginx config below. You can edit it before saving. The file will be saved to /etc/nginx/sites-available/.</p>
-            <textarea id="nginx-generated-config" class="config-editor" spellcheck="false" style="min-height:250px;"></textarea>
-            <div style="display:flex; gap:8px; margin-top:12px;">
-                <button class="btn btn-primary" onclick="nginxSaveNewSite()">Save Site</button>
-                <button class="btn" onclick="loadNginxConfigurator()">Cancel</button>
-            </div>
-        </div>
-    `;
-    nginxLoadAvailableCerts();
+    nginxRenderSiteEditorForm({});
 }
 
 // Cached cert list for the "Use installed certificate" picker. Indexed
@@ -20206,17 +21046,9 @@ function nginxSyncServerNameFromSubdomain() {
 }
 
 async function nginxGenerateAndPreview() {
-    const params = {
-        server_name: document.getElementById('nginx-server-name').value.trim(),
-        listen_port: parseInt(document.getElementById('nginx-listen-port').value) || 80,
-        ssl: document.getElementById('nginx-ssl-toggle').checked,
-        ssl_cert: document.getElementById('nginx-ssl-cert')?.value.trim() || null,
-        ssl_key: document.getElementById('nginx-ssl-key')?.value.trim() || null,
-        proxy_pass: document.getElementById('nginx-proxy-pass').value.trim() || null,
-        root: document.getElementById('nginx-root').value.trim() || null,
-    };
-
-    if (!params.server_name) { showToast('Server name is required', 'error'); return; }
+    _nginxClearApplyError();
+    const params = nginxCollectBuilderParams();
+    if (!params) return null;
 
     try {
         const resp = await fetch(configuratorApiUrl('/api/configurator/nginx/generate'), {
@@ -20225,39 +21057,58 @@ async function nginxGenerateAndPreview() {
             body: JSON.stringify(params)
         });
         const data = await resp.json();
-        if (data.config) {
-            document.getElementById('nginx-generated-config').value = data.config;
-            document.getElementById('nginx-preview-section').style.display = '';
+        if (resp.ok && data.config) {
+            const box = document.getElementById('nginx-generated-config');
+            if (box) box.value = data.config;
+            _nginxGeneratedDirty = false;
+            const prev = document.getElementById('nginx-preview-section');
+            if (prev) prev.style.display = '';
+            return data.config;
         } else {
-            showToast(data.error || 'Failed to generate config', 'error');
+            _nginxShowApplyError(data.error || 'Failed to generate config');
+            return null;
         }
     } catch (e) {
-        showToast('Failed: ' + e.message, 'error');
+        _nginxShowApplyError('Failed: ' + e.message);
+        return null;
     }
 }
 
-async function nginxSaveNewSite() {
-    const serverName = document.getElementById('nginx-server-name').value.trim();
-    const content = document.getElementById('nginx-generated-config').value;
-    const filename = serverName.replace(/[^a-zA-Z0-9.-]/g, '_') + '.conf';
+async function nginxApplyFromBuilder(enableAndReload) {
+    _nginxClearApplyError();
+    const params = nginxCollectBuilderParams();
+    if (!params) return;
 
-    if (!serverName || !content) { showToast('No config to save', 'error'); return; }
+    const previewBox = document.getElementById('nginx-generated-config');
+    let content = (_nginxGeneratedDirty && previewBox && previewBox.value.trim()) ? previewBox.value : null;
+    if (!content) {
+        content = await nginxGenerateAndPreview();
+        if (!content) return;
+    }
+
+    const firstHost = params.server_name.split(/\s+/)[0] || 'site';
+    const filename = _nginxEditingName || (firstHost.replace(/[^a-zA-Z0-9.-]/g, '_') + '.conf');
 
     try {
-        const resp = await fetch(configuratorApiUrl('/api/configurator/nginx/sites'), {
+        const resp = await fetch(configuratorApiUrl('/api/configurator/nginx/sites/apply'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: filename, content })
+            body: JSON.stringify({
+                name: filename,
+                content,
+                enable: !!enableAndReload,
+                reload: !!enableAndReload,
+            }),
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
-            showToast(data.message || 'Site created', 'success');
+            showToast(data.message || 'Site applied', 'success');
             loadNginxConfigurator();
         } else {
-            showToast(data.error || 'Failed to create site', 'error');
+            _nginxShowApplyError(data.error || 'Failed to apply configuration');
         }
     } catch (e) {
-        showToast('Failed: ' + e.message, 'error');
+        _nginxShowApplyError('Request failed: ' + e.message);
     }
 }
 
@@ -49041,7 +49892,7 @@ const APP_ICONS = {
     'minecraft-java': '⛏️', 'minecraft-bedrock': '🧱', 'valheim': '⚔️',
     'terraria': '🌳', 'palworld': '🦎', 'factorio': '🏭', 'cs2': '🔫',
     'rust-game': '🪓', 'ark-survival': '🦖', 'satisfactory': '🔧',
-    'project-zomboid': '🧟', '7dtd': '💀',
+    'project-zomboid': '🧟', '7dtd': '💀', 'nodejs-isolated': '🛡️',
 };
 
 let appStoreViewMode = 'grid';
@@ -49281,17 +50132,32 @@ function openAppStoreInstallModal(appId) {
     // Build user input fields
     const inputsEl = document.getElementById('appstore-install-inputs');
     if (app.user_inputs && app.user_inputs.length > 0) {
-        inputsEl.innerHTML = app.user_inputs.map(inp => {
+        inputsEl.innerHTML = app.user_inputs.map((inp, idx) => {
+            const inputId = `appstore-inp-${idx}-${inp.id}`;
+            const reqMark = inp.required ? ' <span style="color:var(--danger);" title="Required">*</span>' : '';
+            if (inp.input_type === 'select' && Array.isArray(inp.options) && inp.options.length > 0) {
+                const opts = inp.options.map(opt =>
+                    `<option value="${escapeAttr(opt)}" ${opt === (inp.default || '') ? 'selected' : ''}>${escapeHtml(opt)}</option>`
+                ).join('');
+                return `
+                <div style="margin-bottom:12px;">
+                    <label for="${escapeAttr(inputId)}" style="font-size:13px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">${escapeHtml(inp.label)}${reqMark}</label>
+                    <select id="${escapeAttr(inputId)}" class="form-control appstore-user-input"
+                        data-key="${escapeAttr(inp.id)}" data-label="${escapeAttr(inp.label)}" ${inp.required ? 'data-required="1" aria-required="true"' : ''}>
+                        ${opts}
+                    </select>
+                </div>`;
+            }
             const htmlType = inp.input_type === 'password' ? 'password'
                            : inp.input_type === 'number' ? 'number'
                            : 'text';
             const extraAttrs = inp.input_type === 'number' ? 'min="1" step="1"' : '';
             return `
             <div style="margin-bottom:12px;">
-                <label style="font-size:13px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">${escapeHtml(inp.label)}${inp.required ? ' <span style="color:var(--danger);" title="Required">*</span>' : ''}</label>
-                <input type="${htmlType}" ${extraAttrs} class="form-control appstore-user-input"
-                    data-key="${escapeHtml(inp.id)}" data-label="${escapeHtml(inp.label)}" ${inp.required ? 'data-required="1" aria-required="true"' : ''}
-                    placeholder="${escapeHtml(inp.placeholder || inp.default || '')}" value="${escapeHtml(inp.default || '')}">
+                <label for="${escapeAttr(inputId)}" style="font-size:13px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">${escapeHtml(inp.label)}${reqMark}</label>
+                <input id="${escapeAttr(inputId)}" type="${htmlType}" ${extraAttrs} class="form-control appstore-user-input"
+                    data-key="${escapeAttr(inp.id)}" data-label="${escapeAttr(inp.label)}" ${inp.required ? 'data-required="1" aria-required="true"' : ''}
+                    placeholder="${escapeAttr(inp.placeholder || inp.default || '')}" value="${escapeAttr(inp.default || '')}">
             </div>
             `;
         }).join('');
@@ -49342,7 +50208,7 @@ function rebuildAppStoreTargets(app) {
     }
 
     targetsEl.innerHTML = targets.map(t =>
-        `<button class="appstore-target-pill ${t.key === appStoreInstallTarget ? 'active' : ''}" onclick="selectInstallTarget('${t.key}')">${t.label}</button>`
+        `<button type="button" class="appstore-target-pill ${t.key === appStoreInstallTarget ? 'active' : ''}" data-target="${escapeAttr(t.key)}" onclick="selectInstallTarget('${t.key}')">${t.label}</button>`
     ).join('');
 
     // Build/update k8s options
@@ -49385,8 +50251,9 @@ function rebuildAppStoreTargets(app) {
 
 function selectInstallTarget(target) {
     appStoreInstallTarget = target;
-    document.querySelectorAll('#appstore-install-targets .appstore-target-pill').forEach(b => b.classList.remove('active'));
-    event.target.classList.add('active');
+    document.querySelectorAll('#appstore-install-targets .appstore-target-pill').forEach(b => {
+        b.classList.toggle('active', b.dataset.target === target);
+    });
 
     // Show/hide k8s options
     const k8sOpts = document.getElementById('appstore-k8s-options');
@@ -49937,16 +50804,22 @@ async function loadInstalledApps() {
                 ? `<button class="btn btn-sm" onclick='appstoreViewCompose(${jId}, ${jNm}, ${jNode})' title="View compose file">View</button>
                    <button class="btn btn-sm" onclick='appstoreEditCompose(${jId}, ${jNm}, ${jNode})' title="Edit compose file">Edit</button>`
                 : '';
+            const nodeRepoButtons = app.app_id === 'nodejs-isolated'
+                ? `<button class="btn btn-sm" onclick='nodejsSyncRepo(${jId}, ${jNm}, ${jNode})' title="Pull latest commit from GitHub, build, lock permissions &amp; restart">↻ Sync GitHub</button>
+                   <button class="btn btn-sm" onclick='nodejsOpenRepoSettingsModal(${jId}, ${jNm}, ${jNode})' title="Configure GitHub repo, branch, PAT token &amp; update schedule">GitHub Repo</button>`
+                : '';
+            const containerLabel = app.container_name ? ` · <code>${escapeHtml(app.container_name)}</code>` : '';
             const nodeLabel = nodeHost ? ` · ${escapeHtml(nodeHost)}` : '';
             return `<div class="appstore-installed-card">
                 <div style="font-size:28px;">${icon}</div>
                 <div style="flex:1;">
                     <div style="font-weight:600; font-size:14px;">${escapeHtml(displayName)}${composeBadge}</div>
                     <div style="font-size:12px; color:var(--text-muted);">
-                        ${escapeHtml(app.app_id)} · ${escapeHtml(app.target)}${nodeLabel} · Installed ${date}
+                        ${escapeHtml(app.app_id)} · ${escapeHtml(app.target)}${containerLabel}${nodeLabel} · Installed ${date}
                     </div>
                 </div>
-                <div style="display:flex;gap:6px;">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    ${nodeRepoButtons}
                     ${composeButtons}
                     <button class="btn btn-danger btn-sm" onclick='uninstallApp(${jId}, ${jNm}, ${isCompose}, ${jNode})'>Uninstall</button>
                 </div>
@@ -50002,6 +50875,214 @@ function appstoreInstalledUrl(installId, nodeId) {
         return `/api/nodes/${encodeURIComponent(nodeId)}/proxy/appstore/installed/${encodeURIComponent(installId)}`;
     }
     return `/api/appstore/installed/${encodeURIComponent(installId)}`;
+}
+
+// ─── Isolated Node.js App shortcut & GitHub sync / repo settings ───
+
+async function launchIsolatedNodeApp(preferredTarget) {
+    if (!Array.isArray(appStoreApps) || appStoreApps.length === 0) {
+        await loadAppStoreApps();
+    }
+    const target = preferredTarget || 'lxc';
+    appStoreInstallTarget = target;
+    openAppStoreInstallModal('nodejs-isolated');
+
+    const hostSelect = document.getElementById('appstore-install-host');
+    if (hostSelect && typeof currentNodeId !== 'undefined' && currentNodeId) {
+        const hasNode = Array.from(hostSelect.options).some(o => o.value === String(currentNodeId));
+        if (hasNode) {
+            hostSelect.value = String(currentNodeId);
+            if (typeof hostSelect.onchange === 'function') hostSelect.onchange();
+        }
+    }
+    selectInstallTarget(target);
+    const nameEl = document.getElementById('appstore-install-name');
+    if (nameEl) {
+        nameEl.value = '';
+        nameEl.placeholder = 'client-app-name (e.g. acme-portal)';
+        setTimeout(() => { try { nameEl.focus(); } catch (_) {} }, 40);
+    }
+}
+
+async function nodejsSyncRepo(installId, displayName, nodeId) {
+    showToast(`Syncing ${displayName} from GitHub...`, 'info', 4000);
+    try {
+        const resp = await fetch(`${appstoreInstalledUrl(installId, nodeId)}/sync-repo`, { method: 'POST' });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+            showToast(data.message || `${displayName} synced from GitHub`, 'success');
+            if (data.output) {
+                showModal(data.output, `GitHub Sync — ${displayName}`);
+            }
+        } else {
+            showToast(data.error || 'GitHub sync failed', 'error', 0);
+        }
+    } catch (e) {
+        showToast('GitHub sync failed: ' + e.message, 'error', 0);
+    }
+}
+
+async function nodejsOpenRepoSettingsModal(installId, displayName, nodeId) {
+    const prevFocus = document.activeElement;
+    let statusData = {};
+    try {
+        const resp = await fetch(`${appstoreInstalledUrl(installId, nodeId)}/repo-config`);
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            showToast(json.error || 'Failed to load GitHub settings', 'error', 0);
+            return;
+        }
+        statusData = json;
+    } catch (e) {
+        showToast('Failed to load GitHub settings: ' + e.message, 'error', 0);
+        return;
+    }
+
+    const existing = document.getElementById('ws-nodeapp-repo-overlay');
+    if (existing) existing.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'ws-nodeapp-repo-overlay';
+    overlay.className = 'modal-overlay active';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.68);backdrop-filter:blur(3px);z-index:10050;display:flex;align-items:center;justify-content:center;padding:16px;';
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'ws-nrepo-title');
+    dialog.style.cssText = 'background:var(--bg-card,#1a1d24);border:1px solid var(--border);border-radius:12px;width:min(620px,96vw);max-height:88vh;overflow-y:auto;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.55);color:var(--text-primary);';
+
+    const shaLine = statusData.commit_sha
+        ? `Commit <code>${escapeHtml(String(statusData.commit_sha).slice(0, 10))}</code>${statusData.commit_subject ? ' — ' + escapeHtml(statusData.commit_subject) : ''}`
+        : (statusData.status === 'starter' ? 'Starter app (no GitHub repo connected yet)' : 'Not synced yet');
+    const lastErr = statusData.error
+        ? `<div role="alert" style="margin-bottom:12px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#fca5a5;font-size:12px;white-space:pre-wrap;">${escapeHtml(statusData.error)}</div>`
+        : '';
+
+    const curInterval = statusData.auto_update_interval || 'off';
+    const intervalOpts = ['off', '5m', '15m', 'hourly', 'daily']
+        .map(v => `<option value="${v}" ${v === curInterval ? 'selected' : ''}>${v === 'off' ? 'Off (manual sync only)' : v}</option>`)
+        .join('');
+
+    dialog.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">
+            <div>
+                <h3 id="ws-nrepo-title" style="margin:0;font-size:16px;">GitHub Repository — ${escapeHtml(displayName)}</h3>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                    Container: <code>${escapeHtml(statusData.container_name || '')}</code> · ${shaLine}
+                </div>
+            </div>
+            <button type="button" class="btn btn-sm" id="ws-nrepo-x" aria-label="Close GitHub repository settings">✕</button>
+        </div>
+        ${lastErr}
+        <div id="ws-nrepo-err" role="alert" aria-live="assertive" style="display:none;margin-bottom:12px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;font-size:12px;white-space:pre-wrap;"></div>
+        <div style="display:grid;gap:12px;">
+            <div class="form-group">
+                <label for="ws-nrepo-url" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">GitHub Repository URL</label>
+                <input id="ws-nrepo-url" type="text" class="form-control" value="${escapeAttr(statusData.repo || '')}" placeholder="https://github.com/org/private-app.git or org/private-app">
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                <div class="form-group">
+                    <label for="ws-nrepo-branch" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">Branch</label>
+                    <input id="ws-nrepo-branch" type="text" class="form-control" value="${escapeAttr(statusData.branch || 'main')}" placeholder="main">
+                </div>
+                <div class="form-group">
+                    <label for="ws-nrepo-interval" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">Auto-Update Schedule</label>
+                    <select id="ws-nrepo-interval" class="form-control">${intervalOpts}</select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="ws-nrepo-token" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">
+                    GitHub Personal Access Token (private repos)
+                    ${statusData.has_token ? `<span style="color:var(--success);font-weight:normal;"> — configured (${escapeHtml(statusData.token_hint || 'saved')})</span>` : ''}
+                </label>
+                <input id="ws-nrepo-token" type="password" class="form-control" value="" placeholder="${statusData.has_token ? 'Leave blank to keep existing token, or paste new PAT' : 'github_pat_... (stored root-only in /etc/nodeapp/git-auth.inc)'}">
+                ${statusData.has_token ? `<label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;cursor:pointer;"><input id="ws-nrepo-clear-tok" type="checkbox"> Remove stored token (public repo)</label>` : ''}
+            </div>
+            <div class="form-group">
+                <label for="ws-nrepo-build" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">Build Command on Update (optional)</label>
+                <input id="ws-nrepo-build" type="text" class="form-control" value="${escapeAttr(statusData.build_cmd || '')}" placeholder="npm run build">
+            </div>
+            <div class="form-group">
+                <label for="ws-nrepo-start" style="font-weight:600;font-size:12px;display:block;margin-bottom:4px;">Start Command</label>
+                <input id="ws-nrepo-start" type="text" class="form-control" value="${escapeAttr(statusData.start_cmd || 'node server.js')}" placeholder="node server.js">
+            </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="ws-nrepo-cancel">Cancel</button>
+            <button type="button" class="btn" id="ws-nrepo-save">Save Settings</button>
+            <button type="button" class="btn btn-primary" id="ws-nrepo-save-pull">Save &amp; Pull Now</button>
+        </div>`;
+
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+
+    function close() {
+        document.removeEventListener('keydown', onKey);
+        overlay.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function') {
+            try { prevFocus.focus(); } catch (_) {}
+        }
+    }
+    function onKey(e) {
+        if (e.key === 'Escape') { e.preventDefault(); close(); }
+    }
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+    document.getElementById('ws-nrepo-x').onclick = close;
+    document.getElementById('ws-nrepo-cancel').onclick = close;
+
+    async function saveRepo(syncNow) {
+        const errEl = document.getElementById('ws-nrepo-err');
+        if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+        const btnSave = document.getElementById('ws-nrepo-save');
+        const btnPull = document.getElementById('ws-nrepo-save-pull');
+        if (btnSave) btnSave.disabled = true;
+        if (btnPull) btnPull.disabled = true;
+
+        const payload = {
+            git_repo: document.getElementById('ws-nrepo-url').value.trim(),
+            git_branch: document.getElementById('ws-nrepo-branch').value.trim() || 'main',
+            github_token: document.getElementById('ws-nrepo-token').value.trim() || null,
+            clear_token: !!document.getElementById('ws-nrepo-clear-tok')?.checked,
+            build_cmd: document.getElementById('ws-nrepo-build').value.trim(),
+            start_cmd: document.getElementById('ws-nrepo-start').value.trim() || 'node server.js',
+            auto_update_interval: document.getElementById('ws-nrepo-interval').value || 'off',
+            sync_now: !!syncNow,
+        };
+        try {
+            const resp = await fetch(`${appstoreInstalledUrl(installId, nodeId)}/repo-config`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const res = await resp.json().catch(() => ({}));
+            if (resp.ok) {
+                close();
+                showToast(res.message || 'GitHub settings saved', 'success');
+                if (syncNow && res.output) {
+                    showModal(res.output, `GitHub Sync — ${displayName}`);
+                }
+            } else {
+                if (errEl) {
+                    errEl.textContent = res.error || `HTTP ${resp.status}`;
+                    errEl.style.display = 'block';
+                }
+            }
+        } catch (e) {
+            if (errEl) {
+                errEl.textContent = e.message;
+                errEl.style.display = 'block';
+            }
+        } finally {
+            if (btnSave) btnSave.disabled = false;
+            if (btnPull) btnPull.disabled = false;
+        }
+    }
+
+    document.getElementById('ws-nrepo-save').onclick = () => saveRepo(false);
+    document.getElementById('ws-nrepo-save-pull').onclick = () => saveRepo(true);
+    setTimeout(() => { try { document.getElementById('ws-nrepo-url').focus(); } catch (_) {} }, 20);
 }
 
 // ─── Compose view / edit for app-store installs ───

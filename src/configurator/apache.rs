@@ -96,6 +96,7 @@ pub fn list_sites(target: &ExecTarget) -> Result<Vec<SiteEntry>, String> {
                 name: name.trim_end_matches(".disabled").to_string(),
                 enabled: false,
                 config_content: None,
+                ..Default::default()
             });
             continue;
         }
@@ -112,6 +113,7 @@ pub fn list_sites(target: &ExecTarget) -> Result<Vec<SiteEntry>, String> {
             name,
             enabled,
             config_content: None,
+            ..Default::default()
         });
     }
     sites.sort_by(|a, b| a.name.cmp(&b.name));

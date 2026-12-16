@@ -8624,6 +8624,7 @@ pub async fn local_publish(req: HttpRequest, state: web::Data<AppState>, body: w
             ssl_key: Some(kp.clone()),
             proxy_pass: Some(bp.clone()),
             root: None,
+            ..Default::default()
         };
         let cfg = nginx::generate_site_config(&params);
         let target = ExecTarget::Host;
@@ -9490,6 +9491,14 @@ pub async fn containers_cluster(req: HttpRequest, state: web::Data<AppState>) ->
     let self_node = state.cluster.get_all_nodes().into_iter().find(|n| n.is_self);
     let self_id = state.node_id.clone();
     let self_hostname = self_node.as_ref().map(|n| n.hostname.clone()).unwrap_or_default();
+    let self_cluster = self_node.as_ref()
+        .and_then(|n| n.cluster_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "WolfStack".to_string());
+    let self_addr = self_node.as_ref()
+        .and_then(|n| lookup_node_wolfnet_ip(&n.address)
+            .or_else(|| if !n.address.is_empty() { Some(n.address.clone()) } else { None }))
+        .unwrap_or_default();
 
     let mut all: Vec<serde_json::Value> = Vec::new();
     for c in containers::docker_list_all_cached() {
@@ -9497,6 +9506,9 @@ pub async fn containers_cluster(req: HttpRequest, state: web::Data<AppState>) ->
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("node_id".into(), serde_json::json!(self_id));
                 obj.insert("node_hostname".into(), serde_json::json!(self_hostname));
+                obj.insert("cluster_name".into(), serde_json::json!(self_cluster));
+                obj.insert("node_address".into(), serde_json::json!(self_addr));
+                obj.insert("node_is_self".into(), serde_json::json!(true));
             }
             all.push(v);
         }
@@ -9506,6 +9518,9 @@ pub async fn containers_cluster(req: HttpRequest, state: web::Data<AppState>) ->
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("node_id".into(), serde_json::json!(self_id));
                 obj.insert("node_hostname".into(), serde_json::json!(self_hostname));
+                obj.insert("cluster_name".into(), serde_json::json!(self_cluster));
+                obj.insert("node_address".into(), serde_json::json!(self_addr));
+                obj.insert("node_is_self".into(), serde_json::json!(true));
             }
             all.push(v);
         }
@@ -9527,6 +9542,11 @@ pub async fn containers_cluster(req: HttpRequest, state: web::Data<AppState>) ->
         let secret = secret.clone();
         let peer_id = peer.self_id.clone().unwrap_or_else(|| peer.id.clone());
         let peer_host = peer.hostname.clone();
+        let peer_cluster = peer.cluster_name.clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "WolfStack".to_string());
+        let peer_addr = lookup_node_wolfnet_ip(&peer.address)
+            .unwrap_or_else(|| peer.address.clone());
         let h = tokio::spawn(async move {
             let docker_fut = async {
                 for url in &docker_urls {
@@ -9553,16 +9573,19 @@ pub async fn containers_cluster(req: HttpRequest, state: web::Data<AppState>) ->
                 Vec::new()
             };
             let (docker_v, lxc_v) = tokio::join!(docker_fut, lxc_fut);
-            (peer_id, peer_host, docker_v, lxc_v)
+            (peer_id, peer_host, peer_cluster, peer_addr, docker_v, lxc_v)
         });
         handles.push(h);
     }
     for h in handles {
-        if let Ok((pid, host, docker_v, lxc_v)) = h.await {
+        if let Ok((pid, host, cluster_name, addr, docker_v, lxc_v)) = h.await {
             for mut entry in docker_v.into_iter().chain(lxc_v) {
                 if let Some(obj) = entry.as_object_mut() {
                     obj.insert("node_id".into(), serde_json::json!(pid));
                     obj.insert("node_hostname".into(), serde_json::json!(host));
+                    obj.insert("cluster_name".into(), serde_json::json!(cluster_name));
+                    obj.insert("node_address".into(), serde_json::json!(addr));
+                    obj.insert("node_is_self".into(), serde_json::json!(false));
                 }
                 all.push(entry);
             }
@@ -32985,6 +33008,53 @@ pub async fn appstore_compose_put(
     }
 }
 
+/// GET /api/appstore/installed/{install_id}/repo-config — read GitHub sync status for `nodejs-isolated`.
+pub async fn appstore_repo_config_get(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let install_id = path.into_inner();
+    match web::block(move || appstore::get_nodejs_repo_status(&install_id)).await {
+        Ok(Ok(val)) => HttpResponse::Ok().json(val),
+        Ok(Err(e)) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
+    }
+}
+
+/// PUT /api/appstore/installed/{install_id}/repo-config — update GitHub repo / PAT / auto-update schedule.
+pub async fn appstore_repo_config_put(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<appstore::NodeAppRepoConfigUpdate>,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let install_id = path.into_inner();
+    let cfg = body.into_inner();
+    match web::block(move || appstore::update_nodejs_repo_config(&install_id, &cfg)).await {
+        Ok(Ok(val)) => HttpResponse::Ok().json(val),
+        Ok(Err(e)) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
+    }
+}
+
+/// POST /api/appstore/installed/{install_id}/sync-repo — trigger an immediate GitHub pull & restart.
+pub async fn appstore_sync_repo(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let install_id = path.into_inner();
+    match web::block(move || appstore::sync_nodejs_repo(&install_id)).await {
+        Ok(Ok(val)) => HttpResponse::Ok().json(val),
+        Ok(Err(e)) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
+    }
+}
+
 /// POST /api/system/prepare-install-package — write a shell script that
 /// installs a single OS package (currently just the mount-helper packages
 /// nfs-common / cifs-utils) and return a session_id the UI opens as a
@@ -41747,13 +41817,13 @@ pub async fn nginx_list_sites(req: HttpRequest, state: web::Data<AppState>, quer
     }
 }
 
-/// GET /api/configurator/nginx/sites/{name} — read a site config
+/// GET /api/configurator/nginx/sites/{name} — read a site config + parsed builder params
 pub async fn nginx_read_site(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>, query: web::Query<ConfiguratorTarget>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let target = match parse_exec_target(&query) { Ok(t) => t, Err(r) => return r };
     let name = path.into_inner();
-    match web::block(move || crate::configurator::nginx::read_site(&target, &name)).await {
-        Ok(Ok(content)) => HttpResponse::Ok().json(serde_json::json!({ "content": content })),
+    match web::block(move || crate::configurator::nginx::read_site_detailed(&target, &name)).await {
+        Ok(Ok(res)) => HttpResponse::Ok().json(res),
         Ok(Err(e)) => HttpResponse::NotFound().json(serde_json::json!({ "error": e })),
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
     }
@@ -41763,6 +41833,43 @@ pub async fn nginx_read_site(req: HttpRequest, state: web::Data<AppState>, path:
 pub struct SiteConfigRequest {
     pub name: Option<String>,
     pub content: String,
+}
+
+#[derive(Deserialize)]
+pub struct SiteApplyRequest {
+    pub name: String,
+    pub content: String,
+    #[serde(default = "default_true_flag")]
+    pub enable: bool,
+    #[serde(default = "default_true_flag")]
+    pub reload: bool,
+}
+
+fn default_true_flag() -> bool { true }
+
+/// POST /api/configurator/nginx/sites/apply — atomically save, optionally enable, test, and reload
+pub async fn nginx_apply_site(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<SiteApplyRequest>,
+    query: web::Query<ConfiguratorTarget>,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let target = match parse_exec_target(&query) { Ok(t) => t, Err(r) => return r };
+    let req_body = body.into_inner();
+    match web::block(move || {
+        crate::configurator::nginx::apply_site(
+            &target,
+            &req_body.name,
+            &req_body.content,
+            req_body.enable,
+            req_body.reload,
+        )
+    }).await {
+        Ok(Ok(res)) => HttpResponse::Ok().json(res),
+        Ok(Err(e)) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
+    }
 }
 
 /// POST /api/configurator/nginx/sites — create a new site
@@ -41916,8 +42023,10 @@ pub async fn nginx_error_log(req: HttpRequest, state: web::Data<AppState>, query
 /// POST /api/configurator/nginx/generate — generate nginx config from form params
 pub async fn nginx_generate_config(req: HttpRequest, state: web::Data<AppState>, body: web::Json<crate::configurator::nginx::NginxSiteParams>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
-    let config = crate::configurator::nginx::generate_site_config(&body);
-    HttpResponse::Ok().json(serde_json::json!({ "config": config }))
+    match crate::configurator::nginx::generate_site_config_checked(&body) {
+        Ok(config) => HttpResponse::Ok().json(serde_json::json!({ "config": config })),
+        Err(e) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
+    }
 }
 
 /// POST /api/configurator/nginx/bootstrap — install nginx and create default config
@@ -51204,6 +51313,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/api/appstore/installed/{id}", web::delete().to(appstore_uninstall))
         .route("/api/appstore/installed/{id}/compose.yaml", web::get().to(appstore_compose_get))
         .route("/api/appstore/installed/{id}/compose.yaml", web::put().to(appstore_compose_put))
+        .route("/api/appstore/installed/{id}/repo-config", web::get().to(appstore_repo_config_get))
+        .route("/api/appstore/installed/{id}/repo-config", web::put().to(appstore_repo_config_put))
+        .route("/api/appstore/installed/{id}/sync-repo", web::post().to(appstore_sync_repo))
         // System
         .route("/api/config/export", web::get().to(config_export))
         .route("/api/config/import", web::post().to(config_import))
@@ -51358,6 +51470,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/api/configurator/nginx/available-certs", web::get().to(nginx_available_certs))
         .route("/api/configurator/nginx/sites", web::get().to(nginx_list_sites))
         .route("/api/configurator/nginx/sites", web::post().to(nginx_create_site))
+        .route("/api/configurator/nginx/sites/apply", web::post().to(nginx_apply_site))
         .route("/api/configurator/nginx/sites/{name}", web::get().to(nginx_read_site))
         .route("/api/configurator/nginx/sites/{name}", web::put().to(nginx_update_site))
         .route("/api/configurator/nginx/sites/{name}", web::delete().to(nginx_delete_site))

@@ -9,6 +9,7 @@
 //! - LXC containers (create from template, run setup commands)
 //! - Bare metal (install packages directly on the host)
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -326,11 +327,28 @@ pub fn validate_required_inputs(
             && user_inputs.get(&inp.id).map(|v| v.trim()).unwrap_or("").is_empty())
         .map(|inp| inp.label.clone())
         .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("Missing required parameter(s): {}", missing.join(", ")))
+    if !missing.is_empty() {
+        return Err(format!("Missing required parameter(s): {}", missing.join(", ")));
     }
+    if app_id == "nodejs-isolated" {
+        if let Some(p) = user_inputs.get("APP_PORT").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let port: u16 = p.parse().map_err(|_| "Application HTTP Port must be a number between 1 and 65535".to_string())?;
+            if port == 0 {
+                return Err("Application HTTP Port must be between 1 and 65535".to_string());
+            }
+        }
+        if let Some(v) = user_inputs.get("NODE_MAJOR").map(|s| s.trim()).filter(|s| !s.is_empty())
+            && !matches!(v, "20" | "22" | "24")
+        {
+            return Err("Node.js LTS Version must be 20, 22, or 24".to_string());
+        }
+        if let Some(iv) = user_inputs.get("AUTO_UPDATE_INTERVAL").map(|s| s.trim()).filter(|s| !s.is_empty())
+            && !matches!(iv, "off" | "5m" | "15m" | "hourly" | "daily")
+        {
+            return Err("Auto-Update Schedule must be off, 5m, 15m, hourly, or daily".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Install an app
@@ -383,7 +401,11 @@ pub fn install_app(
             msg
         }
         "docker" => install_docker(&app, container_name, user_inputs, &mut sidecar_names)?,
-        "lxc" => install_lxc(&app, container_name, user_inputs)?,
+        "lxc" => {
+            let (msg, actual_id) = install_lxc(&app, container_name, user_inputs)?;
+            persisted_container_name = Some(actual_id);
+            msg
+        }
         "bare" => install_bare_metal(&app, user_inputs)?,
         "vm" => install_vm(&app, container_name, user_inputs)?,
         _ => return Err(format!("Unknown install target: {}", target)),
@@ -609,16 +631,17 @@ fn install_docker(
 /// template — the install path then falls back to synthesising one
 /// from the DockerTarget manifest. Template syntax is
 /// `${user_input_id}` substitution, same rules as env / cmd.
-pub fn handcrafted_compose_template(_app_id: &str) -> Option<&'static str> {
-    None
+pub fn handcrafted_compose_template(app_id: &str) -> Option<&'static str> {
+    match app_id {
+        "nodejs-isolated" => Some(NODEJS_ISOLATED_COMPOSE_TEMPLATE),
+        _ => None,
+    }
 }
 
-/// Host devices / capabilities an app's main container needs, for images
-/// that boot a KVM guest inside Docker. Kept as a lookup by app id for the
-/// same reason as the compose templates above — a DockerTarget field would
-/// have to be added to every catalogue literal. Honoured by all three
-/// Docker paths (direct install, install script, compose); Kubernetes
-/// deploys refuse these apps because a pod gets no `/dev/kvm`.
+/// Host devices / capabilities / security hardening an app's main container
+/// needs. Kept as a lookup by app id so DockerTarget literals across the
+/// catalogue stay concise. Honoured by all three Docker paths (`install_docker`,
+/// `prepare_install`, and compose); Kubernetes deploys refuse KVM-device apps.
 pub fn docker_host_access(app_id: &str) -> Option<crate::containers::DockerHostAccess> {
     match app_id {
         // dockur/macos README: devices /dev/kvm + /dev/net/tun, cap_add
@@ -627,6 +650,20 @@ pub fn docker_host_access(app_id: &str) -> Option<crate::containers::DockerHostA
             devices: &["/dev/kvm", "/dev/net/tun"],
             cap_add: &["NET_ADMIN"],
             stop_timeout_secs: Some(120),
+            ..Default::default()
+        }),
+        // Hardened single-app Node.js container: drop all capabilities except
+        // the minimal set needed for root sync/privilege drop, enforce
+        // no-new-privileges, and mount /tmp + /dev/shm noexec,nosuid,nodev.
+        "nodejs-isolated" => Some(crate::containers::DockerHostAccess {
+            cap_drop: &["ALL"],
+            cap_add: &["SETUID", "SETGID", "CHOWN", "FOWNER", "DAC_OVERRIDE"],
+            security_opt: &["no-new-privileges:true"],
+            tmpfs: &[
+                "/tmp:rw,noexec,nosuid,nodev,size=256m",
+                "/dev/shm:rw,noexec,nosuid,nodev,size=64m",
+            ],
+            ..Default::default()
         }),
         _ => None,
     }
@@ -760,8 +797,9 @@ fn render_compose_service(
     s
 }
 
-/// The `devices` / `cap_add` / `stop_grace_period` keys for a service
-/// already opened by `render_compose_service` (same 4-space indent).
+/// The `devices` / `cap_drop` / `cap_add` / `security_opt` / `tmpfs` / `user` /
+/// `stop_grace_period` keys for a service already opened by
+/// `render_compose_service` (same 4-space indent).
 fn render_compose_host_access(access: &crate::containers::DockerHostAccess) -> String {
     let mut s = String::new();
     if !access.devices.is_empty() {
@@ -770,11 +808,32 @@ fn render_compose_host_access(access: &crate::containers::DockerHostAccess) -> S
             s.push_str(&format!("      - \"{}\"\n", yaml_double_quoted(d)));
         }
     }
+    if !access.cap_drop.is_empty() {
+        s.push_str("    cap_drop:\n");
+        for c in access.cap_drop {
+            s.push_str(&format!("      - \"{}\"\n", yaml_double_quoted(c)));
+        }
+    }
     if !access.cap_add.is_empty() {
         s.push_str("    cap_add:\n");
         for c in access.cap_add {
             s.push_str(&format!("      - \"{}\"\n", yaml_double_quoted(c)));
         }
+    }
+    if !access.security_opt.is_empty() {
+        s.push_str("    security_opt:\n");
+        for opt in access.security_opt {
+            s.push_str(&format!("      - \"{}\"\n", yaml_double_quoted(opt)));
+        }
+    }
+    if !access.tmpfs.is_empty() {
+        s.push_str("    tmpfs:\n");
+        for t in access.tmpfs {
+            s.push_str(&format!("      - \"{}\"\n", yaml_double_quoted(t)));
+        }
+    }
+    if let Some(u) = access.user {
+        s.push_str(&format!("    user: \"{}\"\n", yaml_double_quoted(u)));
     }
     if let Some(secs) = access.stop_timeout_secs {
         s.push_str(&format!("    stop_grace_period: {}s\n", secs));
@@ -839,6 +898,33 @@ fn install_compose(
     let dir = appstore_compose_dir(stack_name);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("create compose dir: {}", e))?;
+
+    // For apps whose handcrafted compose template mounts `./etc:/etc/nodeapp`,
+    // write `seed_files` directly under `./etc` (0600 on bootstrap secrets) so
+    // private tokens never live inside docker-compose.yml or container env.
+    if let Some(ref docker) = app.docker {
+        for seed in &docker.seed_files {
+            if let Some(rel) = seed.container_path.strip_prefix("/etc/nodeapp/") {
+                let target_path = dir.join("etc").join(rel);
+                if let Some(parent) = target_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if !target_path.exists() {
+                    let seeded = substitute_inputs(
+                        std::slice::from_ref(&seed.content), user_inputs,
+                    ).into_iter().next().unwrap_or_default();
+                    let _ = std::fs::write(&target_path, seeded);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = if rel.starts_with("bin/") { 0o755 } else { 0o600 };
+                        let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(mode));
+                    }
+                }
+            }
+        }
+    }
+
     std::fs::write(appstore_compose_file(stack_name), &rendered)
         .map_err(|e| format!("write compose file: {}", e))?;
 
@@ -969,7 +1055,7 @@ fn install_lxc(
     app: &AppManifest,
     container_name: &str,
     user_inputs: &HashMap<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let lxc = app.lxc.as_ref()
         .ok_or("This app doesn't support LXC installation")?;
 
@@ -986,24 +1072,42 @@ fn install_lxc(
     }
     let user_inputs = &inputs;
 
+    let actual_id = if crate::containers::is_proxmox() {
+        let (vmid, _create_msg) = crate::containers::pct_create_api(crate::containers::PctCreateOptions {
+            name: container_name,
+            distribution: &lxc.distribution,
+            release: &lxc.release,
+            architecture: &lxc.architecture,
+            storage_id: None,
+            template_storage_id: None,
+            root_password: None,
+            memory_mb: None,
+            cpu_cores: None,
+            wolfnet_ip: wolfnet_ip.as_deref(),
+            net_mode: "wolfnet",
+            bridge: None,
+            bridge_ip: None,
+            bridge_gateway: None,
+        })?;
+        vmid.to_string()
+    } else {
+        crate::containers::lxc_create(
+            container_name,
+            &lxc.distribution,
+            &lxc.release,
+            &lxc.architecture,
+            None, // default storage
+            None, // default template cache
+        )?;
 
-    // Create the container
-
-    crate::containers::lxc_create(
-        container_name,
-        &lxc.distribution,
-        &lxc.release,
-        &lxc.architecture,
-        None, // default storage
-        None, // default template cache
-    )?;
-
-    // Write WolfNet IP file so it's pre-assigned
-    if let Some(ref ip) = wolfnet_ip {
-        let wolfnet_dir = format!("{}/{}/.wolfnet", crate::containers::lxc_base_dir(container_name), container_name);
-        let _ = std::fs::create_dir_all(&wolfnet_dir);
-        let _ = std::fs::write(format!("{}/ip", wolfnet_dir), ip);
-    }
+        // Write WolfNet IP file so it's pre-assigned
+        if let Some(ref ip) = wolfnet_ip {
+            let wolfnet_dir = format!("{}/{}/.wolfnet", crate::containers::lxc_base_dir(container_name), container_name);
+            let _ = std::fs::create_dir_all(&wolfnet_dir);
+            let _ = std::fs::write(format!("{}/ip", wolfnet_dir), ip);
+        }
+        container_name.to_string()
+    };
 
     // Apps that need extra resources
     if app.id == "opensimngc" {
@@ -1013,7 +1117,7 @@ fn install_lxc(
             cpus: Some("2".into()),
             ..Default::default()
         };
-        let _ = crate::containers::lxc_update_settings(container_name, &settings);
+        let _ = crate::containers::lxc_update_settings(&actual_id, &settings);
     }
 
     // Apps that need special LXC device access
@@ -1025,43 +1129,32 @@ fn install_lxc(
             fuse_enabled: if needs_fuse { Some(true) } else { None },
             ..Default::default()
         };
-        if let Err(e) = crate::containers::lxc_update_settings(container_name, &settings) {
-            eprintln!("Warning: Failed to apply LXC features for {}: {}", container_name, e);
+        if let Err(e) = crate::containers::lxc_update_settings(&actual_id, &settings) {
+            eprintln!("Warning: Failed to apply LXC features for {}: {}", actual_id, e);
         }
     }
 
-    // Start the container temporarily to run setup commands
-
-    crate::containers::lxc_start(container_name)?;
-
-    // Wait for the container to boot
+    // Start the container temporarily to run setup commands (ExecTarget handles both pct and lxc-attach)
+    crate::containers::lxc_start(&actual_id)?;
     std::thread::sleep(std::time::Duration::from_secs(3));
 
-    // Run setup commands inside the container
+    let exec_target = crate::configurator::ExecTarget::Lxc(actual_id.clone());
     let commands = substitute_inputs(&lxc.setup_commands, user_inputs);
     for cmd in &commands {
-
-        let output = std::process::Command::new("lxc-attach")
-            .args(["-n", container_name, "--", "sh", "-c", cmd])
-            .output()
-            .map_err(|e| format!("Failed to run setup command: {}", e))?;
-
-        if !output.status.success() {
-            let _stderr = String::from_utf8_lossy(&output.stderr);
-
+        if let Err(e) = exec_target.exec(cmd) {
+            eprintln!("Setup command warning for {}: {}", actual_id, e);
         }
     }
 
-    // Stop the container — it's configured but not running
+    // Stop the container — it's configured and ready
+    let _ = crate::containers::lxc_stop(&actual_id);
 
-    let _ = crate::containers::lxc_stop(container_name);
-
-    let mut msg = format!("{} configured as LXC container '{}' (stopped)", app.name, container_name);
+    let mut msg = format!("{} configured as LXC container '{}' (stopped)", app.name, actual_id);
     if let Some(ref ip) = wolfnet_ip {
         msg.push_str(&format!(" — WolfNet IP: {}", ip));
     }
     msg.push_str(". Start the container when ready.");
-    Ok(msg)
+    Ok((msg, actual_id))
 }
 
 fn install_bare_metal(
@@ -2021,6 +2114,1002 @@ fn install_vm(
 
 // ─── Helpers ───
 
+/// Redact values of `input_type == "password"` inputs before echoing setup commands to the live console.
+pub fn redact_secret_inputs(
+    cmd: &str,
+    user_inputs_def: &[UserInput],
+    values: &HashMap<String, String>,
+) -> String {
+    let mut out = cmd.to_string();
+    for inp in user_inputs_def {
+        if inp.input_type != "password" {
+            continue;
+        }
+        if let Some(val) = values.get(&inp.id) {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let escaped = shell_escape(val);
+            if escaped != "''" {
+                out = out.replace(&escaped, "'••••••••'");
+            }
+            out = out.replace(val, "••••••••");
+        }
+    }
+    out
+}
+
+/// Handcrafted Docker Compose template for `nodejs-isolated` — mirrors
+/// `docker_host_access("nodejs-isolated")` hardening and keeps `GITHUB_TOKEN`
+/// in `./etc/bootstrap.env` (0600) instead of environment variables.
+const NODEJS_ISOLATED_COMPOSE_TEMPLATE: &str = r#"# Hardened Isolated Node.js App — Docker Compose
+services:
+  ${CONTAINER_NAME}:
+    image: node:22-bookworm
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT}:${APP_PORT}"
+    environment:
+      - "NODE_ENV=production"
+      - "PORT=${APP_PORT}"
+      - "HOST=0.0.0.0"
+      - "NPM_CONFIG_IGNORE_SCRIPTS=true"
+    volumes:
+      - "./app:/opt/app"
+      - "./etc:/etc/nodeapp"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "SETUID"
+      - "SETGID"
+      - "CHOWN"
+      - "FOWNER"
+      - "DAC_OVERRIDE"
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=256m"
+      - "/dev/shm:rw,noexec,nosuid,nodev,size=64m"
+    command:
+      - "sh"
+      - "-c"
+      - "base64 -d /etc/nodeapp/bin/configure-repo.b64 > /usr/local/bin/nodeapp-configure-repo && base64 -d /etc/nodeapp/bin/sync.b64 > /usr/local/bin/nodeapp-sync && base64 -d /etc/nodeapp/bin/supervisor.b64 > /usr/local/bin/nodeapp-supervisor && chmod 0755 /usr/local/bin/nodeapp-configure-repo /usr/local/bin/nodeapp-sync /usr/local/bin/nodeapp-supervisor && exec /usr/local/bin/nodeapp-supervisor"
+"#;
+
+/// Script installed inside both LXC and Docker `nodejs-isolated` containers as
+/// `/usr/local/bin/nodeapp-configure-repo`. Writes `0600 root:root` credentials
+/// and metadata cleanly without embedding tokens in `.git/config` or runtime env.
+/// NOTE: must NOT contain any `${VAR}` bash braces because Docker seed_files are
+/// checked by `every_placeholder_is_declared`. Always use `$VAR` (no braces).
+const NODEAPP_CONFIGURE_SCRIPT: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+RAW_REPO="${1:-}"
+RAW_BRANCH="${2:-main}"
+RAW_TOKEN="${3:-}"
+KEEP_TOKEN="${4:-0}"
+RAW_BUILD="${5:-}"
+RAW_START="${6:-node server.js}"
+RAW_INTERVAL="${7:-off}"
+RAW_PORT="${8:-}"
+
+mkdir -p /etc/nodeapp /var/lib/nodeapp
+chmod 700 /etc/nodeapp
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+REPO="$(trim "$RAW_REPO")"
+BRANCH="$(trim "$RAW_BRANCH")"
+TOKEN="$(trim "$RAW_TOKEN")"
+BUILD_CMD="$(trim "$RAW_BUILD")"
+START_CMD="$(trim "$RAW_START")"
+INTERVAL="$(trim "$RAW_INTERVAL")"
+
+[ -n "$BRANCH" ] || BRANCH="main"
+[ -n "$START_CMD" ] || START_CMD="node server.js"
+case "$INTERVAL" in
+  off|5m|15m|hourly|daily) ;;
+  *) echo "Invalid auto-update interval: $INTERVAL" >&2; exit 1 ;;
+esac
+
+if ! printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]+$' || [ "${BRANCH#-}" != "$BRANCH" ]; then
+  echo "Invalid branch name" >&2
+  exit 1
+fi
+
+# Support owner/repo shorthand and strip any inline https://token@github.com/
+if [ -n "$REPO" ]; then
+  if printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+    REPO="https://github.com/$REPO.git"
+  fi
+  if printf '%s' "$REPO" | grep -Eq '^https://[^/@]+@github\.com/'; then
+    EMBED_PART="${REPO#https://}"
+    EMBED_PART="${EMBED_PART%%@github.com/*}"
+    EMBED_PART="${EMBED_PART#x-access-token:}"
+    if [ -z "$TOKEN" ] && [ -n "$EMBED_PART" ]; then
+      TOKEN="$EMBED_PART"
+      KEEP_TOKEN="0"
+    fi
+    REPO="https://github.com/${REPO#*@github.com/}"
+  fi
+  if printf '%s' "$REPO" | grep -Eq '[[:space:]"'\'';`$|&<>]' || ! printf '%s' "$REPO" | grep -Eq '^(https://|http://|git@|ssh://)'; then
+    echo "Repository URL must be https://..., git@..., or owner/repo without spaces or shell metacharacters" >&2
+    exit 1
+  fi
+fi
+
+# Preserve existing APP_PORT when not explicitly passed
+CUR_PORT="3000"
+if [ -f /etc/nodeapp/app.env ]; then
+  CUR_PORT="$(grep -E '^PORT=' /etc/nodeapp/app.env | head -n1 | cut -d= -f2 || echo 3000)"
+fi
+PORT="${RAW_PORT:-$CUR_PORT}"
+if ! printf '%s' "$PORT" | grep -Eq '^[0-9]+$' || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  PORT="3000"
+fi
+
+cat > /etc/nodeapp/app.env << EOF
+NODE_ENV=production
+HOST=0.0.0.0
+PORT=$PORT
+NPM_CONFIG_IGNORE_SCRIPTS=true
+EOF
+chmod 600 /etc/nodeapp/app.env
+
+printf '%s\n' "$START_CMD" > /etc/nodeapp/start-cmd
+chmod 644 /etc/nodeapp/start-cmd
+
+printf '%s\n' "$BUILD_CMD" > /etc/nodeapp/build-cmd
+chmod 600 /etc/nodeapp/build-cmd
+
+HAS_TOKEN="0"
+TOKEN_HINT=""
+if [ -f /etc/nodeapp/repo-meta.env ]; then
+  # shellcheck disable=SC1091
+  . /etc/nodeapp/repo-meta.env || true
+fi
+
+if [ "$KEEP_TOKEN" != "1" ]; then
+  if [ -n "$TOKEN" ]; then
+    B64="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')"
+    cat > /etc/nodeapp/git-auth.inc << EOF
+[http "https://github.com/"]
+	extraheader = AUTHORIZATION: basic $B64
+EOF
+    chmod 600 /etc/nodeapp/git-auth.inc
+    HAS_TOKEN="1"
+    LAST4="$(printf '%s' "$TOKEN" | tail -c 4)"
+    TOKEN_HINT="••••••••$LAST4"
+  else
+    : > /etc/nodeapp/git-auth.inc
+    chmod 600 /etc/nodeapp/git-auth.inc
+    HAS_TOKEN="0"
+    TOKEN_HINT=""
+  fi
+fi
+
+{
+  printf 'GIT_REPO=%q\n' "$REPO"
+  printf 'GIT_BRANCH=%q\n' "$BRANCH"
+  printf 'AUTO_UPDATE_INTERVAL=%q\n' "$INTERVAL"
+  printf 'APP_PORT=%q\n' "$PORT"
+  printf 'HAS_TOKEN=%q\n' "$HAS_TOKEN"
+  printf 'TOKEN_HINT=%q\n' "$TOKEN_HINT"
+} > /etc/nodeapp/repo-meta.env
+chmod 600 /etc/nodeapp/repo-meta.env
+
+# Configure systemd timer in LXC if systemd is running here
+if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/nodeapp-sync.service ]; then
+  TIMER_VAL=""
+  case "$INTERVAL" in
+    5m) TIMER_VAL="5min" ;;
+    15m) TIMER_VAL="15min" ;;
+    hourly) TIMER_VAL="1h" ;;
+    daily) TIMER_VAL="1d" ;;
+    off) TIMER_VAL="" ;;
+  esac
+  if [ -n "$TIMER_VAL" ] && [ -n "$REPO" ]; then
+    cat > /etc/systemd/system/nodeapp-sync.timer << EOF
+[Unit]
+Description=Periodic GitHub update check for Isolated Node.js app
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=$TIMER_VAL
+RandomizedDelaySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now nodeapp-sync.timer >/dev/null 2>&1 || true
+  else
+    systemctl disable --now nodeapp-sync.timer >/dev/null 2>&1 || true
+  fi
+fi
+"#;
+
+/// Script installed inside both LXC and Docker `nodejs-isolated` containers as
+/// `/usr/local/bin/nodeapp-sync`. Pulls updates via root-only `/etc/nodeapp/git-auth.inc`,
+/// runs npm/build unprivileged with clean environment, locks `/opt/app` read-only
+/// for the runtime user, and restarts the app service/supervisor child.
+const NODEAPP_SYNC_SCRIPT: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+FORCE="0"
+if [ "${1:-}" = "--force" ]; then
+  FORCE="1"
+fi
+
+mkdir -p /run /var/lib/nodeapp /opt/app /opt/app/data /opt/app/logs
+exec 9>/run/nodeapp-sync.lock
+flock -n 9 || { echo "Sync already in progress"; exit 0; }
+
+if id -u nodeapp >/dev/null 2>&1; then
+  RUNTIME_USER="nodeapp"
+  DEPLOY_USER="deploy"
+else
+  RUNTIME_USER="node"
+  DEPLOY_USER="node"
+fi
+
+GIT_REPO=""
+GIT_BRANCH="main"
+AUTO_UPDATE_INTERVAL="off"
+HAS_TOKEN="0"
+TOKEN_HINT=""
+if [ -f /etc/nodeapp/repo-meta.env ]; then
+  # shellcheck disable=SC1091
+  . /etc/nodeapp/repo-meta.env || true
+fi
+BUILD_CMD=""
+[ -f /etc/nodeapp/build-cmd ] && IFS= read -r BUILD_CMD < /etc/nodeapp/build-cmd || true
+START_CMD="node server.js"
+[ -f /etc/nodeapp/start-cmd ] && IFS= read -r START_CMD < /etc/nodeapp/start-cmd || true
+
+write_status() {
+  local st="$1"
+  local sha="$2"
+  local subj="$3"
+  local err="$4"
+  node -e '
+const fs = require("fs");
+const [repo, branch, interval, hasToken, tokenHint, buildCmd, startCmd, status, sha, subj, err] = process.argv.slice(1);
+let prev = {};
+try { prev = JSON.parse(fs.readFileSync("/var/lib/nodeapp/sync-status.json", "utf8")); } catch {}
+const now = new Date().toISOString();
+const out = {
+  repo,
+  branch,
+  auto_update_interval: interval || "off",
+  has_token: hasToken === "1",
+  token_hint: tokenHint || "",
+  build_cmd: buildCmd || "",
+  start_cmd: startCmd || "node server.js",
+  status,
+  commit_sha: sha || prev.commit_sha || "",
+  commit_subject: subj || prev.commit_subject || "",
+  last_check_at: now,
+  last_sync_at: (status === "ok" || status === "starter") ? now : (prev.last_sync_at || null),
+  error: err || null
+};
+fs.writeFileSync("/var/lib/nodeapp/sync-status.json", JSON.stringify(out, null, 2));
+' "$GIT_REPO" "$GIT_BRANCH" "$AUTO_UPDATE_INTERVAL" "$HAS_TOKEN" "$TOKEN_HINT" "$BUILD_CMD" "$START_CMD" "$st" "$sha" "$subj" "$err"
+  chmod 644 /var/lib/nodeapp/sync-status.json
+}
+
+lock_permissions() {
+  chown -R "$DEPLOY_USER:$RUNTIME_USER" /opt/app
+  chmod -R u=rwX,g=rX,o= /opt/app
+  if [ -d /opt/app/.git ]; then
+    chown -R root:root /opt/app/.git
+    chmod -R 700 /opt/app/.git
+  fi
+  mkdir -p /opt/app/data /opt/app/logs
+  chown -R "$RUNTIME_USER:$RUNTIME_USER" /opt/app/data /opt/app/logs
+  chmod 750 /opt/app/data /opt/app/logs
+}
+
+restart_runtime() {
+  if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/nodeapp.service ]; then
+    systemctl restart nodeapp.service
+  elif [ -f /run/nodeapp-child.pid ]; then
+    touch /run/nodeapp-reload
+    CHILD_PID="$(cat /run/nodeapp-child.pid 2>/dev/null || true)"
+    if [ -n "$CHILD_PID" ]; then
+      kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+write_starter_app() {
+  if [ ! -f /opt/app/package.json ]; then
+    cat > /opt/app/package.json << 'EOF'
+{
+  "name": "isolated-node-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  }
+}
+EOF
+  fi
+  if [ ! -f /opt/app/server.js ]; then
+    cat > /opt/app/server.js << 'EOF'
+const http = require("http");
+const os = require("os");
+
+const port = Number(process.env.PORT || 3000);
+const host = process.env.HOST || "0.0.0.0";
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/healthz") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, hostname: os.hostname(), port }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({
+    service: "wolfstack-nodejs-isolated",
+    hostname: os.hostname(),
+    uid: typeof process.getuid === "function" ? process.getuid() : null,
+    node: process.version
+  }));
+});
+
+server.listen(port, host, () => {
+  console.log(`Isolated Node.js starter app listening on http://${host}:${port}`);
+});
+EOF
+  fi
+}
+
+if [ -z "$GIT_REPO" ]; then
+  write_starter_app
+  lock_permissions
+  write_status "starter" "" "Starter app (no GitHub repo connected)" ""
+  if [ "$FORCE" = "1" ]; then
+    restart_runtime || true
+  fi
+  echo "Starter Node.js app ready"
+  exit 0
+fi
+
+GIT_INC="/etc/nodeapp/git-auth.inc"
+GIT_ARGS=(-c safe.directory=/opt/app -c safe.directory=/opt/app-stage)
+if [ -s "$GIT_INC" ]; then
+  GIT_ARGS+=(-c "include.path=$GIT_INC")
+fi
+
+# Fast check if repo already checked out on the same remote/branch and not --force
+if [ "$FORCE" != "1" ] && [ -d /opt/app/.git ]; then
+  CUR_URL="$(git -C /opt/app remote get-url origin 2>/dev/null || true)"
+  if [ "$CUR_URL" = "$GIT_REPO" ]; then
+    if GIT_TERMINAL_PROMPT=0 git "${GIT_ARGS[@]}" -C /opt/app fetch --depth 1 origin "$GIT_BRANCH" >/dev/null 2>&1; then
+      LOCAL_SHA="$(git -C /opt/app rev-parse HEAD 2>/dev/null || true)"
+      REMOTE_SHA="$(git -C /opt/app rev-parse FETCH_HEAD 2>/dev/null || true)"
+      if [ -n "$LOCAL_SHA" ] && [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
+        SUBJ="$(git -C /opt/app log -1 --pretty=%s 2>/dev/null || true)"
+        write_status "ok" "$LOCAL_SHA" "$SUBJ" ""
+        echo "Already up to date at $LOCAL_SHA"
+        exit 0
+      fi
+    fi
+  fi
+fi
+
+# Full clean clone into staging dir so failed clone/npm/build never breaks live /opt/app
+rm -rf /opt/app-stage
+if ! ERR_MSG="$(GIT_TERMINAL_PROMPT=0 git "${GIT_ARGS[@]}" clone --depth 1 --branch "$GIT_BRANCH" "$GIT_REPO" /opt/app-stage 2>&1)"; then
+  write_status "error" "" "" "git clone failed: $ERR_MSG"
+  echo "git clone failed: $ERR_MSG" >&2
+  exit 1
+fi
+
+# Lock .git away from build/runtime user
+chown -R root:root /opt/app-stage/.git
+chmod -R 700 /opt/app-stage/.git
+NEW_SHA="$(git -C /opt/app-stage rev-parse HEAD 2>/dev/null || true)"
+NEW_SUBJ="$(git -C /opt/app-stage log -1 --pretty=%s 2>/dev/null || true)"
+
+chown -R "$DEPLOY_USER:$DEPLOY_USER" /opt/app-stage
+chown -R root:root /opt/app-stage/.git
+chmod -R 700 /opt/app-stage/.git
+
+mkdir -p /var/lib/nodeapp/build-home
+chown "$DEPLOY_USER:$DEPLOY_USER" /var/lib/nodeapp/build-home
+chmod 700 /var/lib/nodeapp/build-home
+
+if [ -f /opt/app-stage/package.json ]; then
+  if [ -n "$BUILD_CMD" ]; then
+    NPM_CMD="if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts; fi"
+    if ! BUILD_ERR="$(setpriv --reuid="$DEPLOY_USER" --regid="$DEPLOY_USER" --init-groups --no-new-privs env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/var/lib/nodeapp/build-home NODE_ENV=development NPM_CONFIG_IGNORE_SCRIPTS=true sh -c "cd /opt/app-stage && $NPM_CMD && $BUILD_CMD" 2>&1)"; then
+      rm -rf /opt/app-stage
+      write_status "error" "" "" "Build failed: $BUILD_ERR"
+      echo "Build failed: $BUILD_ERR" >&2
+      exit 1
+    fi
+  else
+    NPM_CMD="if [ -f package-lock.json ]; then npm ci --omit=dev --ignore-scripts; else npm install --omit=dev --ignore-scripts; fi"
+    if ! NPM_ERR="$(setpriv --reuid="$DEPLOY_USER" --regid="$DEPLOY_USER" --init-groups --no-new-privs env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/var/lib/nodeapp/build-home NODE_ENV=production NPM_CONFIG_IGNORE_SCRIPTS=true sh -c "cd /opt/app-stage && $NPM_CMD" 2>&1)"; then
+      rm -rf /opt/app-stage
+      write_status "error" "" "" "npm install failed: $NPM_ERR"
+      echo "npm install failed: $NPM_ERR" >&2
+      exit 1
+    fi
+  fi
+fi
+
+# Update /opt/app in place (Docker mounts /opt/app as a volume, so renaming
+# /opt/app itself fails with EBUSY; keep data/ and logs/ untouched in place).
+mkdir -p /opt/app/data /opt/app/logs
+find /opt/app -mindepth 1 -maxdepth 1 ! -name data ! -name logs -exec rm -rf {} +
+shopt -s dotglob
+for item in /opt/app-stage/*; do
+  base="$(basename "$item")"
+  if [ "$base" = "data" ] || [ "$base" = "logs" ]; then
+    continue
+  fi
+  mv "$item" /opt/app/
+done
+shopt -u dotglob
+rm -rf /opt/app-stage
+
+lock_permissions
+write_status "ok" "$NEW_SHA" "$NEW_SUBJ" ""
+restart_runtime || true
+echo "Updated $GIT_REPO ($GIT_BRANCH) to $NEW_SHA: $NEW_SUBJ"
+"#;
+
+/// Docker PID-1 supervisor script decoded to `/usr/local/bin/nodeapp-supervisor`.
+/// Keeps secrets root-only in `/etc/nodeapp/`, syncs GitHub on boot & optional schedule,
+/// and runs the Node app via `setpriv` UID 1000 (`node`) with zero capabilities and clean env.
+const NODEAPP_DOCKER_SUPERVISOR_SCRIPT: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v git >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+fi
+
+if [ -f /etc/nodeapp/bootstrap.env ]; then
+  RAW_GIT_REPO=""
+  RAW_GIT_BRANCH="main"
+  RAW_GITHUB_TOKEN=""
+  RAW_BUILD_CMD=""
+  RAW_START_CMD="node server.js"
+  RAW_AUTO_UPDATE="off"
+  RAW_APP_PORT="3000"
+  # shellcheck disable=SC1091
+  . /etc/nodeapp/bootstrap.env
+  /usr/local/bin/nodeapp-configure-repo \
+    "$RAW_GIT_REPO" "$RAW_GIT_BRANCH" "$RAW_GITHUB_TOKEN" "0" \
+    "$RAW_BUILD_CMD" "$RAW_START_CMD" "$RAW_AUTO_UPDATE" "$RAW_APP_PORT"
+  rm -f /etc/nodeapp/bootstrap.env
+fi
+
+# Ensure git + starter/repo is synced on first boot
+/usr/local/bin/nodeapp-sync --force || true
+
+interval_to_secs() {
+  case "$1" in
+    5m) echo 300 ;;
+    15m) echo 900 ;;
+    hourly) echo 3600 ;;
+    daily) echo 86400 ;;
+    *) echo 0 ;;
+  esac
+}
+
+(
+  while true; do
+    AUTO_UPDATE_INTERVAL="off"
+    if [ -f /etc/nodeapp/repo-meta.env ]; then
+      # shellcheck disable=SC1091
+      . /etc/nodeapp/repo-meta.env || true
+    fi
+    SECS="$(interval_to_secs "$AUTO_UPDATE_INTERVAL")"
+    if [ "$SECS" -gt 0 ]; then
+      sleep "$SECS"
+      /usr/local/bin/nodeapp-sync >/dev/null 2>&1 || true
+    else
+      sleep 60
+    fi
+  done
+) &
+
+STOPPING="0"
+trap 'STOPPING="1"; [ -f /run/nodeapp-child.pid ] && kill -TERM "$(cat /run/nodeapp-child.pid)" 2>/dev/null || true; exit 0' TERM INT
+
+while [ "$STOPPING" = "0" ]; do
+  APP_PORT="3000"
+  if [ -f /etc/nodeapp/app.env ]; then
+    APP_PORT="$(grep -E '^PORT=' /etc/nodeapp/app.env | head -n1 | cut -d= -f2 || echo 3000)"
+  fi
+  START_CMD="node server.js"
+  if [ -f /etc/nodeapp/start-cmd ]; then
+    IFS= read -r START_CMD < /etc/nodeapp/start-cmd || START_CMD="node server.js"
+  fi
+  rm -f /run/nodeapp-reload
+
+  setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --no-new-privs \
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      HOME=/tmp NODE_ENV=production HOST=0.0.0.0 PORT="$APP_PORT" NPM_CONFIG_IGNORE_SCRIPTS=true \
+      sh -c "cd /opt/app && exec $START_CMD" &
+  CHILD_PID="$!"
+  echo "$CHILD_PID" > /run/nodeapp-child.pid
+
+  wait "$CHILD_PID" || true
+  if [ "$STOPPING" = "1" ]; then
+    break
+  fi
+  if [ ! -f /run/nodeapp-reload ]; then
+    sleep 3
+  fi
+done
+"#;
+
+/// Escape a bare script so we can write it cleanly inside an LXC setup command without placeholder collision.
+fn lxc_write_file_cmd(dest: &str, body: &str, mode: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    format!(
+        "mkdir -p \"$(dirname '{dest}')\" && printf '%s' '{encoded}' | base64 -d > '{dest}' && chmod {mode} '{dest}'",
+        dest = dest,
+        encoded = encoded,
+        mode = mode,
+    )
+}
+
+/// Read live GitHub sync status for a `nodejs-isolated` container (no secret token returned).
+pub fn get_nodejs_repo_status(install_id: &str) -> Result<serde_json::Value, String> {
+    let installed = load_installed();
+    let rec = installed.iter().find(|a| a.install_id == install_id)
+        .ok_or_else(|| format!("Install ID '{}' not found", install_id))?;
+    if rec.app_id != "nodejs-isolated" {
+        return Err("GitHub repo sync is only supported for Isolated Node.js App installs".to_string());
+    }
+    let cname = rec.container_name.as_deref()
+        .ok_or("Container name is missing for this installation")?;
+    let target = match rec.target.as_str() {
+        "lxc" => crate::configurator::ExecTarget::Lxc(cname.to_string()),
+        "docker" => crate::configurator::ExecTarget::Docker(cname.to_string()),
+        other => return Err(format!("Unsupported target '{}'", other)),
+    };
+    let raw = target.read_file("/var/lib/nodeapp/sync-status.json")
+        .unwrap_or_else(|_| "{}".to_string());
+    let mut val: serde_json::Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("container_name".into(), serde_json::json!(cname));
+        obj.insert("target".into(), serde_json::json!(rec.target));
+    }
+    Ok(val)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeAppRepoConfigUpdate {
+    #[serde(default)]
+    pub git_repo: String,
+    #[serde(default = "default_main_branch")]
+    pub git_branch: String,
+    #[serde(default)]
+    pub github_token: Option<String>,
+    #[serde(default)]
+    pub clear_token: bool,
+    #[serde(default)]
+    pub build_cmd: String,
+    #[serde(default = "default_node_start_cmd")]
+    pub start_cmd: String,
+    #[serde(default = "default_interval_off")]
+    pub auto_update_interval: String,
+    #[serde(default)]
+    pub sync_now: bool,
+}
+
+fn default_main_branch() -> String { "main".to_string() }
+fn default_node_start_cmd() -> String { "node server.js".to_string() }
+fn default_interval_off() -> String { "off".to_string() }
+
+/// Update GitHub repository / PAT / schedule settings on a running `nodejs-isolated` container
+/// (never stores the raw token in container env or `.git/config`), and optionally trigger a pull.
+pub fn update_nodejs_repo_config(
+    install_id: &str,
+    cfg: &NodeAppRepoConfigUpdate,
+) -> Result<serde_json::Value, String> {
+    let installed = load_installed();
+    let rec = installed.iter().find(|a| a.install_id == install_id)
+        .ok_or_else(|| format!("Install ID '{}' not found", install_id))?;
+    if rec.app_id != "nodejs-isolated" {
+        return Err("GitHub repo config is only supported for Isolated Node.js App installs".to_string());
+    }
+    let cname = rec.container_name.as_deref()
+        .ok_or("Container name is missing for this installation")?;
+    let target = match rec.target.as_str() {
+        "lxc" => crate::configurator::ExecTarget::Lxc(cname.to_string()),
+        "docker" => crate::configurator::ExecTarget::Docker(cname.to_string()),
+        other => return Err(format!("Unsupported target '{}'", other)),
+    };
+
+    let raw_tok = cfg.github_token.as_deref().unwrap_or("").trim();
+    let is_sentinel = raw_tok.contains("••••");
+    let (token_val, keep_flag) = if cfg.clear_token {
+        ("", "0")
+    } else if !raw_tok.is_empty() && !is_sentinel {
+        (raw_tok, "0")
+    } else {
+        ("", "1")
+    };
+
+    // Pass parameters via base64-encoded env file piped to stdin (never argv so ps never leaks PAT)
+    let payload = format!(
+        "R_REPO={}\nR_BRANCH={}\nR_TOKEN={}\nR_KEEP={}\nR_BUILD={}\nR_START={}\nR_INTERVAL={}\n",
+        shell_escape(&cfg.git_repo),
+        shell_escape(&cfg.git_branch),
+        shell_escape(token_val),
+        keep_flag,
+        shell_escape(&cfg.build_cmd),
+        shell_escape(&cfg.start_cmd),
+        shell_escape(&cfg.auto_update_interval),
+    );
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+    let script = format!(
+        "set -euo pipefail; TMPF=$(mktemp /run/nodeapp-cfg.XXXXXX); chmod 600 \"$TMPF\"; \
+         printf '%s' '{}' | base64 -d > \"$TMPF\"; . \"$TMPF\"; rm -f \"$TMPF\"; \
+         /usr/local/bin/nodeapp-configure-repo \"$R_REPO\" \"$R_BRANCH\" \"$R_TOKEN\" \"$R_KEEP\" \"$R_BUILD\" \"$R_START\" \"$R_INTERVAL\"",
+        b64
+    );
+    let (out, err, ok) = target.exec_full(&script)?;
+    if !ok {
+        return Err(format!("Failed to update repo config: {}", if err.is_empty() { out } else { err }));
+    }
+
+    let mut sync_output = String::new();
+    if cfg.sync_now {
+        let (sout, serr, sok) = target.exec_full("/usr/local/bin/nodeapp-sync --force")?;
+        sync_output = format!("{}\n{}", sout, serr).trim().to_string();
+        if !sok {
+            return Err(format!("Repo config saved, but GitHub pull failed:\n{}", sync_output));
+        }
+    }
+
+    let status = get_nodejs_repo_status(install_id).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(serde_json::json!({
+        "message": if cfg.sync_now { "GitHub repository saved and synced" } else { "GitHub repository configuration saved" },
+        "output": sync_output,
+        "status": status,
+    }))
+}
+
+/// Immediately pull the latest code from GitHub, install dependencies/build, lock permissions, and restart.
+pub fn sync_nodejs_repo(install_id: &str) -> Result<serde_json::Value, String> {
+    let installed = load_installed();
+    let rec = installed.iter().find(|a| a.install_id == install_id)
+        .ok_or_else(|| format!("Install ID '{}' not found", install_id))?;
+    if rec.app_id != "nodejs-isolated" {
+        return Err("GitHub repo sync is only supported for Isolated Node.js App installs".to_string());
+    }
+    let cname = rec.container_name.as_deref()
+        .ok_or("Container name is missing for this installation")?;
+    let target = match rec.target.as_str() {
+        "lxc" => crate::configurator::ExecTarget::Lxc(cname.to_string()),
+        "docker" => crate::configurator::ExecTarget::Docker(cname.to_string()),
+        other => return Err(format!("Unsupported target '{}'", other)),
+    };
+    let (stdout, stderr, ok) = target.exec_full("/usr/local/bin/nodeapp-sync --force")?;
+    let combined = format!("{}\n{}", stdout, stderr).trim().to_string();
+    if !ok {
+        return Err(format!("GitHub sync failed:\n{}", combined));
+    }
+    let status = get_nodejs_repo_status(install_id).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(serde_json::json!({
+        "message": if combined.is_empty() { "GitHub sync completed".to_string() } else { combined.lines().last().unwrap_or("GitHub sync completed").to_string() },
+        "output": combined,
+        "status": status,
+    }))
+}
+
+fn nodejs_isolated_manifest() -> AppManifest {
+    let lxc_setup = vec![
+        "RAW_NODE_VER=${NODE_MAJOR}; case \"$RAW_NODE_VER\" in 20|22|24) ;; *) RAW_NODE_VER=22 ;; esac; apt-get update && apt-get install -y ca-certificates curl gnupg git iptables sudo && curl -fsSL \"https://deb.nodesource.com/setup_${RAW_NODE_VER}.x\" | bash - && apt-get install -y nodejs".to_string(),
+        "id -u deploy >/dev/null 2>&1 || useradd -m -s /bin/bash deploy; id -u nodeapp >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d /opt/app nodeapp; mkdir -p /opt/app/data /opt/app/logs /etc/nodeapp /var/lib/nodeapp".to_string(),
+        lxc_write_file_cmd("/usr/local/bin/nodeapp-configure-repo", NODEAPP_CONFIGURE_SCRIPT, "0755"),
+        lxc_write_file_cmd("/usr/local/bin/nodeapp-sync", NODEAPP_SYNC_SCRIPT, "0755"),
+        r#"cat > /usr/local/bin/nodeapp-start << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CMD="node server.js"
+[ -f /etc/nodeapp/start-cmd ] && IFS= read -r CMD < /etc/nodeapp/start-cmd || true
+[ -n "$CMD" ] || CMD="node server.js"
+cd /opt/app
+exec sh -c "$CMD"
+EOF
+chmod 755 /usr/local/bin/nodeapp-start
+cat > /usr/local/bin/nodeapp-deploy << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/local/bin/nodeapp-sync --force
+EOF
+chmod 755 /usr/local/bin/nodeapp-deploy"#.to_string(),
+        r#"cat > /etc/systemd/system/nodeapp-firewall.service << 'EOF'
+[Unit]
+Description=Isolated Node.js egress & ingress firewall
+Before=nodeapp.service
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nodeapp-firewall.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/nodeapp.service << 'EOF'
+[Unit]
+Description=Isolated Node.js Application
+After=network-online.target nodeapp-firewall.service
+Wants=network-online.target nodeapp-firewall.service
+
+[Service]
+Type=simple
+User=nodeapp
+Group=nodeapp
+WorkingDirectory=/opt/app
+EnvironmentFile=/etc/nodeapp/app.env
+ExecStart=/usr/local/bin/nodeapp-start
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+NoExecPaths=/tmp /var/tmp /dev/shm
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/app/data /opt/app/logs
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/nodeapp-sync.service << 'EOF'
+[Unit]
+Description=Pull latest code from GitHub for Isolated Node.js app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nodeapp-sync
+EOF
+systemctl daemon-reload"#.to_string(),
+        r#"RAW_PORT=${APP_PORT}; RAW_ALLOWED=${ALLOWED_INTERNAL_ENDPOINTS}; RAW_SSH=${DEPLOY_SSH_KEY}; \
+printf '%s\n' "$RAW_ALLOWED" > /etc/nodeapp/raw-allowed && chmod 600 /etc/nodeapp/raw-allowed; \
+: > /etc/nodeapp/allowed-egress.conf; \
+for tok in $(tr ',' ' ' < /etc/nodeapp/raw-allowed); do \
+  printf '%s' "$tok" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$' && printf '%s\n' "$tok" >> /etc/nodeapp/allowed-egress.conf; \
+done; rm -f /etc/nodeapp/raw-allowed; chmod 600 /etc/nodeapp/allowed-egress.conf; \
+HAS_SSH="0"; if printf '%s' "$RAW_SSH" | grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-) '; then HAS_SSH="1"; fi; \
+printf 'APP_PORT=%s\nHAS_SSH=%s\n' "$RAW_PORT" "$HAS_SSH" > /etc/nodeapp/fw.env && chmod 600 /etc/nodeapp/fw.env; \
+cat > /usr/local/sbin/nodeapp-firewall.sh << 'FWEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+APP_PORT="3000"
+HAS_SSH="0"
+[ -f /etc/nodeapp/fw.env ] && . /etc/nodeapp/fw.env || true
+if ! command -v iptables >/dev/null 2>&1 || ! iptables -L OUTPUT >/dev/null 2>&1; then
+  echo "iptables unavailable inside container namespace — skipping in-container lateral firewall" >&2
+  exit 0
+fi
+iptables -F INPUT || true
+iptables -F OUTPUT || true
+iptables -P INPUT DROP || true
+iptables -P OUTPUT ACCEPT || true
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -p tcp --dport "$APP_PORT" -j ACCEPT
+if [ "$HAS_SSH" = "1" ]; then iptables -A INPUT -p tcp --dport 22 -j ACCEPT; fi
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
+iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
+if [ -f /etc/nodeapp/allowed-egress.conf ]; then
+  while IFS= read -r ep; do
+    [ -n "$ep" ] || continue
+    ip="${ep%:*}"; port="${ep##*:}"
+    iptables -A OUTPUT -p tcp -d "$ip" --dport "$port" -j ACCEPT
+  done < /etc/nodeapp/allowed-egress.conf
+fi
+iptables -A OUTPUT -d 169.254.0.0/16 -m conntrack --ctstate NEW -j REJECT
+iptables -A OUTPUT -p tcp -m multiport --dports 22,8006,8553,8554 -m conntrack --ctstate NEW -j REJECT
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+  iptables -A OUTPUT -d "$cidr" -m conntrack --ctstate NEW -j REJECT
+done
+FWEOF
+chmod 755 /usr/local/sbin/nodeapp-firewall.sh; \
+if [ "$HAS_SSH" = "1" ]; then \
+  apt-get install -y openssh-server && \
+  mkdir -p /home/deploy/.ssh && printf '%s\n' "$RAW_SSH" > /home/deploy/.ssh/authorized_keys && \
+  chown -R deploy:deploy /home/deploy/.ssh && chmod 700 /home/deploy/.ssh && chmod 600 /home/deploy/.ssh/authorized_keys && \
+  printf 'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAllowUsers deploy\n' > /etc/ssh/sshd_config.d/99-nodeapp-hardening.conf && \
+  printf 'deploy ALL=(root) NOPASSWD: /usr/local/bin/nodeapp-deploy, /bin/systemctl restart nodeapp.service, /bin/systemctl status nodeapp.service\n' > /etc/sudoers.d/nodeapp-deploy && \
+  chmod 440 /etc/sudoers.d/nodeapp-deploy && \
+  systemctl enable --now ssh || true; \
+fi"#.to_string(),
+        "RAW_REPO=${GIT_REPO}; RAW_BRANCH=${GIT_BRANCH}; RAW_TOKEN=${GITHUB_TOKEN}; RAW_BUILD=${BUILD_CMD}; RAW_START=${START_CMD}; RAW_INTERVAL=${AUTO_UPDATE_INTERVAL}; RAW_PORT=${APP_PORT}; /usr/local/bin/nodeapp-configure-repo \"$RAW_REPO\" \"$RAW_BRANCH\" \"$RAW_TOKEN\" \"0\" \"$RAW_BUILD\" \"$RAW_START\" \"$RAW_INTERVAL\" \"$RAW_PORT\"".to_string(),
+        "/usr/local/bin/nodeapp-sync --force || true".to_string(),
+        "systemctl enable nodeapp-firewall.service nodeapp.service".to_string(),
+    ];
+
+    let bootstrap_seed = SeedFile {
+        container_path: "/etc/nodeapp/bootstrap.env".into(),
+        content: concat!(
+            "RAW_GIT_REPO=${GIT_REPO}\n",
+            "RAW_GIT_BRANCH=${GIT_BRANCH}\n",
+            "RAW_GITHUB_TOKEN=${GITHUB_TOKEN}\n",
+            "RAW_BUILD_CMD=${BUILD_CMD}\n",
+            "RAW_START_CMD=${START_CMD}\n",
+            "RAW_AUTO_UPDATE=${AUTO_UPDATE_INTERVAL}\n",
+            "RAW_APP_PORT=${APP_PORT}\n",
+        ).into(),
+    };
+
+    AppManifest {
+        id: "nodejs-isolated".into(),
+        name: "Isolated Node.js App".into(),
+        icon: "🛡️".into(),
+        category: "Wolf".into(),
+        description: "Hardened single-app Node.js container (1 app = 1 container; Node.js / Express / Next.js / Vite). Non-root runtime, read-only code & node_modules, noexec /tmp & /dev/shm, root-only secrets, optional private or public GitHub repo sync (on-demand + scheduled), and LXC lateral-movement egress firewall.".into(),
+        website: Some("https://nodejs.org".into()),
+        docker: Some(DockerTarget {
+            image: "node:22-bookworm".into(),
+            ports: vec!["3000:3000".into()],
+            env: vec![
+                "NODE_ENV=production".into(),
+                "PORT=${APP_PORT}".into(),
+                "HOST=0.0.0.0".into(),
+                "NPM_CONFIG_IGNORE_SCRIPTS=true".into(),
+            ],
+            volumes: vec![
+                "nodeapp_code:/opt/app".into(),
+                "nodeapp_etc:/etc/nodeapp".into(),
+            ],
+            sidecars: vec![],
+            seed_files: vec![
+                SeedFile {
+                    container_path: "/etc/nodeapp/bin/configure-repo.b64".into(),
+                    content: base64::engine::general_purpose::STANDARD.encode(NODEAPP_CONFIGURE_SCRIPT.as_bytes()),
+                },
+                SeedFile {
+                    container_path: "/etc/nodeapp/bin/sync.b64".into(),
+                    content: base64::engine::general_purpose::STANDARD.encode(NODEAPP_SYNC_SCRIPT.as_bytes()),
+                },
+                SeedFile {
+                    container_path: "/etc/nodeapp/bin/supervisor.b64".into(),
+                    content: base64::engine::general_purpose::STANDARD.encode(NODEAPP_DOCKER_SUPERVISOR_SCRIPT.as_bytes()),
+                },
+                bootstrap_seed,
+            ],
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                "base64 -d /etc/nodeapp/bin/configure-repo.b64 > /usr/local/bin/nodeapp-configure-repo && base64 -d /etc/nodeapp/bin/sync.b64 > /usr/local/bin/nodeapp-sync && base64 -d /etc/nodeapp/bin/supervisor.b64 > /usr/local/bin/nodeapp-supervisor && chmod 0755 /usr/local/bin/nodeapp-configure-repo /usr/local/bin/nodeapp-sync /usr/local/bin/nodeapp-supervisor && exec /usr/local/bin/nodeapp-supervisor".into(),
+            ],
+        }),
+        lxc: Some(LxcTarget {
+            distribution: "debian".into(),
+            release: "bookworm".into(),
+            architecture: crate::containers::host_container_arch().into(),
+            setup_commands: lxc_setup,
+        }),
+        bare_metal: None,
+        vm: None,
+        user_inputs: vec![
+            UserInput {
+                id: "APP_PORT".into(),
+                label: "Application HTTP Port".into(),
+                input_type: "number".into(),
+                default: Some("3000".into()),
+                required: true,
+                placeholder: Some("3000".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "NODE_MAJOR".into(),
+                label: "Node.js LTS Version (LXC)".into(),
+                input_type: "select".into(),
+                default: Some("22".into()),
+                required: true,
+                placeholder: None,
+                options: vec!["22".into(), "20".into(), "24".into()],
+            },
+            UserInput {
+                id: "GIT_REPO".into(),
+                label: "GitHub Repository URL (public or private)".into(),
+                input_type: "text".into(),
+                default: Some("".into()),
+                required: false,
+                placeholder: Some("https://github.com/org/repo.git or org/repo (blank = starter app)".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "GIT_BRANCH".into(),
+                label: "Git Branch".into(),
+                input_type: "text".into(),
+                default: Some("main".into()),
+                required: false,
+                placeholder: Some("main".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "GITHUB_TOKEN".into(),
+                label: "GitHub Personal Access Token (optional — for private repos)".into(),
+                input_type: "password".into(),
+                default: Some("".into()),
+                required: false,
+                placeholder: Some("github_pat_... (stored root-only; never exposed to Node process)".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "BUILD_CMD".into(),
+                label: "Build Command on Update (optional)".into(),
+                input_type: "text".into(),
+                default: Some("".into()),
+                required: false,
+                placeholder: Some("e.g. npm run build (leave blank for runtime-only apps)".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "START_CMD".into(),
+                label: "Start Command".into(),
+                input_type: "text".into(),
+                default: Some("node server.js".into()),
+                required: true,
+                placeholder: Some("node server.js or npm start".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "AUTO_UPDATE_INTERVAL".into(),
+                label: "Auto-Update Schedule from GitHub".into(),
+                input_type: "select".into(),
+                default: Some("off".into()),
+                required: true,
+                placeholder: None,
+                options: vec!["off".into(), "5m".into(), "15m".into(), "hourly".into(), "daily".into()],
+            },
+            UserInput {
+                id: "ALLOWED_INTERNAL_ENDPOINTS".into(),
+                label: "Allowed Internal DB/Service IP:Port (LXC firewall, optional)".into(),
+                input_type: "text".into(),
+                default: Some("".into()),
+                required: false,
+                placeholder: Some("10.0.10.50:3306, 10.0.10.51:6379 (blank = block private LAN/WolfNet egress)".into()),
+                options: vec![],
+            },
+            UserInput {
+                id: "DEPLOY_SSH_KEY".into(),
+                label: "Developer SSH Public Key for 'deploy' user (LXC only, optional)".into(),
+                input_type: "text".into(),
+                default: Some("".into()),
+                required: false,
+                placeholder: Some("ssh-ed25519 AAAA... (blank = SSH stays off)".into()),
+                options: vec![],
+            },
+        ],
+    }
+}
+
 /// Replace ${VAR} placeholders with user input values (shell-escaped for safety)
 fn substitute_inputs(templates: &[String], inputs: &HashMap<String, String>) -> Vec<String> {
     templates.iter().map(|t| {
@@ -2708,9 +3797,10 @@ pub fn prepare_install(options: PrepareInstallOptions<'_>) -> Result<(String, St
                 if !commands.is_empty() {
                     script.push_str("echo -e '\\033[1;33m▸ Running setup commands...\\033[0m'\n");
                     for cmd in &commands {
+                        let display = redact_secret_inputs(cmd, &app.user_inputs, user_inputs);
                         script.push_str(&format!(
                             "echo -e '\\033[0;90m  $ {}\\033[0m'\n",
-                            cmd.replace('\'', "'\\''")
+                            display.replace('\'', "'\\''")
                         ));
                         script.push_str(&format!(
                             "pct exec {} -- sh -c {} || echo -e '\\033[0;31m  ⚠ setup command failed (continuing)\\033[0m'\n",
@@ -2779,9 +3869,10 @@ pub fn prepare_install(options: PrepareInstallOptions<'_>) -> Result<(String, St
                 if !commands.is_empty() {
                     script.push_str("echo -e '\\033[1;33m▸ Running setup commands...\\033[0m'\n");
                     for cmd in &commands {
+                        let display = redact_secret_inputs(cmd, &app.user_inputs, user_inputs);
                         script.push_str(&format!(
                             "echo -e '\\033[0;90m  $ {}\\033[0m'\n",
-                            cmd.replace('\'', "'\\''")
+                            display.replace('\'', "'\\''")
                         ));
                         script.push_str(&format!(
                             "lxc-attach -n {} -- sh -c {}\n",
@@ -2830,9 +3921,10 @@ pub fn prepare_install(options: PrepareInstallOptions<'_>) -> Result<(String, St
             if !commands.is_empty() {
                 script.push_str("echo -e '\\033[1;33m▸ Running post-install configuration...\\033[0m'\n");
                 for cmd in &commands {
+                    let display = redact_secret_inputs(cmd, &app.user_inputs, user_inputs);
                     script.push_str(&format!(
                         "echo -e '\\033[0;90m  $ {}\\033[0m'\n",
-                        cmd.replace('\'', "'\\''")
+                        display.replace('\'', "'\\''")
                     ));
                     script.push_str(&format!("sh -c {}\n", shell_escape(cmd)));
                 }
@@ -2884,14 +3976,16 @@ pub fn prepare_install(options: PrepareInstallOptions<'_>) -> Result<(String, St
     script.push_str("echo -e '\\033[0;36m  Container is stopped — start it when ready.\\033[0m'\n");
     script.push_str("echo -e '\\033[0;90m  You can close this terminal now.\\033[0m'\n");
 
-    // Write the script
+    // Write the script with 0700 so passwords / GitHub PATs inside the script
+    // are never world-readable in /tmp.
     std::fs::write(&script_path, &script)
         .map_err(|e| format!("Failed to write install script: {}", e))?;
 
-    // Make executable
-    let _ = std::process::Command::new("chmod")
-        .args(["+x", &script_path])
-        .output();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+    }
 
     Ok((session_id, script_path))
 }
@@ -10046,6 +11140,9 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
         // Health
         AppManifest { id: "fasten-health".into(), name: "Fasten Health".into(), icon: "🏥".into(), category: "Other".into(), description: "Personal health record aggregator — pull medical records from hospitals and insurers".into(), website: Some("https://fastenhealth.com".into()), docker: Some(DockerTarget { image: "ghcr.io/fastenhealth/fasten-onprem:latest".into(), ports: vec!["9090:8080".into()], env: vec![], volumes: vec!["fasten_db:/opt/fasten/db".into()], sidecars: vec![], seed_files: vec![], cmd: vec![] }), lxc: None, bare_metal: None, vm: None, user_inputs: vec![] },
 
+        // Isolated Node.js per-app container (LXC + Docker + Compose + private/public GitHub repo sync)
+        nodejs_isolated_manifest(),
+
     ]
 }
 
@@ -10121,6 +11218,75 @@ mod tests {
         // Apps without host access render no such keys.
         let plain = resolve_compose_template("cloudflared").unwrap();
         assert!(!plain.contains("devices:") && !plain.contains("cap_add:"));
+    }
+
+    #[test]
+    fn nodejs_isolated_hardening_and_github_sync_contract() {
+        let app = get_app("nodejs-isolated").expect("nodejs-isolated must exist in catalogue");
+        assert!(app.lxc.is_some(), "must support LXC");
+        assert!(app.docker.is_some(), "must support Docker");
+
+        for expected in ["APP_PORT", "NODE_MAJOR", "GIT_REPO", "GIT_BRANCH", "GITHUB_TOKEN", "BUILD_CMD", "START_CMD", "AUTO_UPDATE_INTERVAL"] {
+            assert!(app.user_inputs.iter().any(|u| u.id == expected), "missing input {}", expected);
+        }
+
+        let access = docker_host_access("nodejs-isolated").unwrap();
+        let args = access.create_args();
+        assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]), "{:?}", args);
+        assert!(args.windows(2).any(|w| w == ["--security-opt", "no-new-privileges:true"]), "{:?}", args);
+        assert!(args.iter().any(|a| a.contains("/tmp:rw,noexec,nosuid,nodev")), "{:?}", args);
+        assert!(args.iter().any(|a| a.contains("/dev/shm:rw,noexec,nosuid,nodev")), "{:?}", args);
+
+        let yaml = resolve_compose_template("nodejs-isolated").unwrap();
+        assert!(yaml.contains("no-new-privileges:true"), "{}", yaml);
+        assert!(yaml.contains("/tmp:rw,noexec,nosuid,nodev"), "{}", yaml);
+        assert!(!yaml.contains("GITHUB_TOKEN"), "PAT must never be in compose env:\n{}", yaml);
+
+        // Input validation
+        let mut bad_port = HashMap::new();
+        bad_port.insert("APP_PORT".into(), "0".into());
+        bad_port.insert("NODE_MAJOR".into(), "22".into());
+        bad_port.insert("START_CMD".into(), "node server.js".into());
+        bad_port.insert("AUTO_UPDATE_INTERVAL".into(), "off".into());
+        assert!(validate_required_inputs("nodejs-isolated", &bad_port).is_err());
+
+        let mut good = HashMap::new();
+        good.insert("APP_PORT".into(), "3000".into());
+        good.insert("NODE_MAJOR".into(), "22".into());
+        good.insert("START_CMD".into(), "npm start".into());
+        good.insert("AUTO_UPDATE_INTERVAL".into(), "5m".into());
+        good.insert("GITHUB_TOKEN".into(), "github_pat_secret_1234".into());
+        assert!(validate_required_inputs("nodejs-isolated", &good).is_ok());
+
+        let redacted = redact_secret_inputs("RAW_TOKEN='github_pat_secret_1234'", &app.user_inputs, &good);
+        assert!(!redacted.contains("github_pat_secret_1234"), "{}", redacted);
+        assert!(redacted.contains("••••••••"), "{}", redacted);
+    }
+
+    #[test]
+    fn nodejs_isolated_scripts_pass_bash_syntax_check() {
+        use std::io::Write;
+        for (name, script) in [
+            ("configure-repo", NODEAPP_CONFIGURE_SCRIPT),
+            ("sync", NODEAPP_SYNC_SCRIPT),
+            ("supervisor", NODEAPP_DOCKER_SUPERVISOR_SCRIPT),
+        ] {
+            let mut child = std::process::Command::new("bash")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("bash -n must execute");
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{} failed bash -n:\n{}",
+                name,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

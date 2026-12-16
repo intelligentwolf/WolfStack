@@ -14525,6 +14525,10 @@ pub struct DockerCreateOptions<'a> {
 pub struct DockerHostAccess {
     pub devices: &'static [&'static str],
     pub cap_add: &'static [&'static str],
+    pub cap_drop: &'static [&'static str],
+    pub security_opt: &'static [&'static str],
+    pub tmpfs: &'static [&'static str],
+    pub user: Option<&'static str>,
     pub stop_timeout_secs: Option<u32>,
 }
 
@@ -14554,9 +14558,25 @@ impl DockerHostAccess {
             args.push("--device".to_string());
             args.push(d.to_string());
         }
+        for c in self.cap_drop {
+            args.push("--cap-drop".to_string());
+            args.push(c.to_string());
+        }
         for c in self.cap_add {
             args.push("--cap-add".to_string());
             args.push(c.to_string());
+        }
+        for opt in self.security_opt {
+            args.push("--security-opt".to_string());
+            args.push(opt.to_string());
+        }
+        for t in self.tmpfs {
+            args.push("--tmpfs".to_string());
+            args.push(t.to_string());
+        }
+        if let Some(u) = self.user {
+            args.push("--user".to_string());
+            args.push(u.to_string());
         }
         if let Some(secs) = self.stop_timeout_secs {
             args.push("--stop-timeout".to_string());
