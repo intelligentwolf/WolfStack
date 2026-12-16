@@ -1730,7 +1730,12 @@
                                 applications as Docker containers, LXC containers, or directly on the host.</p>
                         </div>
                     </div>
-
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <button type="button" class="btn appstore-tab-btn active" onclick="switchAppStoreTab('browse')"
+                            id="appstore-tab-browse"><span class="ws-icon-clean-wrap" data-icon="package"></span> Browse</button>
+                        <button type="button" class="btn appstore-tab-btn" onclick="switchAppStoreTab('installed')"
+                            id="appstore-tab-installed"><span class="ws-icon-clean-wrap" data-icon="check-circle"></span> Installed</button>
+                    </div>
                 </div>
             </div>
 
@@ -1772,85 +1777,9 @@
                 </div>
             </div>
 
-
-
-            <!-- Install Modal -->
-            <div id="appstore-install-modal" class="modal-overlay" style="display:none;">
-                <div class="modal" style="max-width:520px; width:90%; max-height:85vh; display:flex; flex-direction:column;">
-                    <div class="modal-header">
-                        <h3 id="appstore-install-title">Install App</h3>
-                        <button class="modal-close" onclick="closeAppStoreInstallModal()">&times;</button>
-                    </div>
-                    <div class="modal-body" style="overflow-y:auto; flex:1;">
-                        <div style="margin-bottom:16px;">
-                            <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;"><span class="ws-icon-clean-wrap" data-icon="computer"></span> Deploy
-                                To</label>
-                            <select id="appstore-install-host" class="form-control" style="width:100%;">
-                                <!-- Populated from allNodes by JS -->
-                            </select>
-                        </div>
-                        <div style="margin-bottom:16px;">
-                            <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Container
-                                Name</label>
-                            <input type="text" id="appstore-install-name" class="form-control" placeholder="my-app">
-                        </div>
-                        <div style="margin-bottom:16px;">
-                            <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;"><span class="ws-icon-clean-wrap" data-icon="save"></span> Storage</label>
-                            <select id="appstore-install-storage" class="form-control" style="width:100%;">
-                                <option value="">Default</option>
-                            </select>
-                            <small id="appstore-install-storage-info" style="color:var(--text-muted); font-size:11px;"></small>
-                        </div>
-                        <div style="margin-bottom:16px;">
-                            <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Install
-                                Target</label>
-                            <div style="display:flex; gap:8px;" id="appstore-install-targets">
-                                <!-- Target buttons injected by JS -->
-                            </div>
-                        </div>
-                        <div id="appstore-install-ports-section" style="margin-bottom:16px; display:none;">
-                            <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Port Mappings</label>
-                            <div id="appstore-install-ports-list" style="display:flex; flex-direction:column; gap:6px;"></div>
-                            <button type="button" onclick="addDockerPortRow('appstore-install-ports-list')" class="btn btn-sm" style="margin-top:6px; font-size:11px; padding:4px 12px;">+ Add Port</button>
-                        </div>
-                        <div id="appstore-install-inputs">
-                            <!-- Dynamic user inputs injected by JS -->
-                        </div>
-                        <div id="appstore-install-deployment" style="margin-top:12px; display:none;">
-                            <!-- Dynamic deployment-mode radio injected by JS (docker-run vs docker-compose); hidden unless the app supports compose. -->
-                        </div>
-                        <details id="appstore-advanced-settings" style="margin-top:12px;">
-                            <summary style="font-size:13px; font-weight:600; cursor:pointer; color:var(--text-secondary); user-select:none;">Advanced Settings</summary>
-                            <div style="margin-top:12px; display:flex; flex-direction:column; gap:12px;">
-                                <div>
-                                    <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Extra Environment Variables</label>
-                                    <div id="appstore-extra-env-list" style="display:flex; flex-direction:column; gap:4px;"></div>
-                                    <button type="button" onclick="addAppStoreEnvRow()" class="btn btn-sm" style="margin-top:4px; font-size:11px; padding:3px 10px;">+ Add Variable</button>
-                                </div>
-                                <div>
-                                    <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Extra Volume Mounts</label>
-                                    <div id="appstore-extra-vol-list" style="display:flex; flex-direction:column; gap:4px;"></div>
-                                    <button type="button" onclick="addAppStoreVolRow()" class="btn btn-sm" style="margin-top:4px; font-size:11px; padding:3px 10px;">+ Add Volume</button>
-                                </div>
-                                <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-                                    <div>
-                                        <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Memory Limit</label>
-                                        <input type="text" id="appstore-memory-limit" class="form-control" placeholder="e.g. 512m, 2g" style="font-size:12px;">
-                                    </div>
-                                    <div>
-                                        <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">CPU Limit</label>
-                                        <input type="text" id="appstore-cpu-limit" class="form-control" placeholder="e.g. 0.5, 2" style="font-size:12px;">
-                                    </div>
-                                </div>
-                            </div>
-                        </details>
-                    </div>
-                    <div class="modal-footer">
-                        <button class="btn" onclick="closeAppStoreInstallModal()">Cancel</button>
-                        <button class="btn btn-primary" id="appstore-install-btn" onclick="executeAppStoreInstall()"><span class="ws-icon-clean-wrap" data-icon="rocket"></span>
-                            Install</button>
-                    </div>
-                </div>
+            <!-- Installed Tab -->
+            <div id="appstore-installed-tab" style="display:none;">
+                <div id="appstore-installed-list"></div>
             </div>
         </div>
 
@@ -11837,6 +11766,85 @@ region = us-east-1"></textarea>
                 <div class="modal-footer">
                     <button class="btn" id="wolf-dialog-cancel-btn" onclick="wolfDialogCancel()">Cancel</button>
                     <button class="btn btn-primary" id="wolf-dialog-ok-btn" onclick="wolfDialogOk()">Confirm</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- App Store Install Modal (top-level so it works from App Store, LXC, and Docker pages) -->
+        <div id="appstore-install-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="appstore-install-title" style="display:none;">
+            <div class="modal" style="max-width:520px; width:90%; max-height:85vh; display:flex; flex-direction:column;">
+                <div class="modal-header">
+                    <h3 id="appstore-install-title">Install App</h3>
+                    <button class="modal-close" aria-label="Close" onclick="closeAppStoreInstallModal()">&times;</button>
+                </div>
+                <div class="modal-body" style="overflow-y:auto; flex:1;">
+                    <div style="margin-bottom:16px;">
+                        <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;"><span class="ws-icon-clean-wrap" data-icon="computer"></span> Deploy
+                            To</label>
+                        <select id="appstore-install-host" class="form-control" style="width:100%;">
+                            <!-- Populated from allNodes by JS -->
+                        </select>
+                    </div>
+                    <div style="margin-bottom:16px;">
+                        <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Container
+                            Name</label>
+                        <input type="text" id="appstore-install-name" class="form-control" placeholder="my-app">
+                    </div>
+                    <div style="margin-bottom:16px;">
+                        <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;"><span class="ws-icon-clean-wrap" data-icon="save"></span> Storage</label>
+                        <select id="appstore-install-storage" class="form-control" style="width:100%;">
+                            <option value="">Default</option>
+                        </select>
+                        <small id="appstore-install-storage-info" style="color:var(--text-muted); font-size:11px;"></small>
+                    </div>
+                    <div style="margin-bottom:16px;">
+                        <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Install
+                            Target</label>
+                        <div style="display:flex; gap:8px;" id="appstore-install-targets">
+                            <!-- Target buttons injected by JS -->
+                        </div>
+                    </div>
+                    <div id="appstore-install-ports-section" style="margin-bottom:16px; display:none;">
+                        <label style="font-size:13px; font-weight:600; display:block; margin-bottom:6px;">Port Mappings</label>
+                        <div id="appstore-install-ports-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+                        <button type="button" onclick="addDockerPortRow('appstore-install-ports-list')" class="btn btn-sm" style="margin-top:6px; font-size:11px; padding:4px 12px;">+ Add Port</button>
+                    </div>
+                    <div id="appstore-install-inputs">
+                        <!-- Dynamic user inputs injected by JS -->
+                    </div>
+                    <div id="appstore-install-deployment" style="margin-top:12px; display:none;">
+                        <!-- Dynamic deployment-mode radio injected by JS (docker-run vs docker-compose); hidden unless the app supports compose. -->
+                    </div>
+                    <details id="appstore-advanced-settings" style="margin-top:12px;">
+                        <summary style="font-size:13px; font-weight:600; cursor:pointer; color:var(--text-secondary); user-select:none;">Advanced Settings</summary>
+                        <div style="margin-top:12px; display:flex; flex-direction:column; gap:12px;">
+                            <div>
+                                <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Extra Environment Variables</label>
+                                <div id="appstore-extra-env-list" style="display:flex; flex-direction:column; gap:4px;"></div>
+                                <button type="button" onclick="addAppStoreEnvRow()" class="btn btn-sm" style="margin-top:4px; font-size:11px; padding:3px 10px;">+ Add Variable</button>
+                            </div>
+                            <div>
+                                <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Extra Volume Mounts</label>
+                                <div id="appstore-extra-vol-list" style="display:flex; flex-direction:column; gap:4px;"></div>
+                                <button type="button" onclick="addAppStoreVolRow()" class="btn btn-sm" style="margin-top:4px; font-size:11px; padding:3px 10px;">+ Add Volume</button>
+                            </div>
+                            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                                <div>
+                                    <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">Memory Limit</label>
+                                    <input type="text" id="appstore-memory-limit" class="form-control" placeholder="e.g. 512m, 2g" style="font-size:12px;">
+                                </div>
+                                <div>
+                                    <label style="font-size:12px; font-weight:500; display:block; margin-bottom:4px; color:var(--text-secondary);">CPU Limit</label>
+                                    <input type="text" id="appstore-cpu-limit" class="form-control" placeholder="e.g. 0.5, 2" style="font-size:12px;">
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn" onclick="closeAppStoreInstallModal()">Cancel</button>
+                    <button class="btn btn-primary" id="appstore-install-btn" onclick="executeAppStoreInstall()"><span class="ws-icon-clean-wrap" data-icon="rocket"></span>
+                        Install</button>
                 </div>
             </div>
         </div>

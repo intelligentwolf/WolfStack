@@ -30041,6 +30041,7 @@ async function loadDockerContainers() {
         const [containersResp, statsResp] = await Promise.all([
             fetch(apiUrl('/api/containers/docker')),
             fetch(apiUrl('/api/containers/docker/stats')),
+            loadNodejsIsolatedInstalls(loadNodeId),
         ]);
 
         // Discard response if user switched to a different server/page
@@ -30329,6 +30330,7 @@ function dockerCardHtml(c) {
                 ${portWarning}
             </div>
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:6px;">
+                ${nodejsContainerBadgeHtml('docker', c.name, c.name)}
                 <span data-update-badge="docker:${c.name}"></span>
                 <span data-image-update-badge="${escapeAttr(c.name)}"></span>
                 ${imageUpdateSettingsChip(c.name, c.image)}
@@ -30413,7 +30415,10 @@ function lxcCardHtml(c, s) {
                     ${cpuPct >= 0 ? `<span title="${escapeHtml(cpu.title)}">${cpu.text}</span>` : ''}
                     ${c.fs_type ? `<span>FS: ${escapeHtml(c.fs_type)}</span>` : ''}
                 </div>
-                <span data-update-badge="lxc:${c.name}"></span>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:6px;">
+                    ${nodejsContainerBadgeHtml('lxc', c.name, c.hostname || c.name)}
+                    <span data-update-badge="lxc:${c.name}"></span>
+                </div>
             </div>
         </div>`;
 }
@@ -30926,7 +30931,7 @@ function renderDockerContainers(containers) {
             const sColor = s.status === 'running' ? '#10b981' : '#ef4444';
             return `<span style="display:inline-block;font-size:10px;padding:1px 6px;border-radius:3px;background:${sColor}22;color:${sColor};border:1px solid ${sColor}44;">${s.name}</span>`;
         }).join('') : '';
-        const badgeRow = `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:3px;">${svcItems}<span data-update-badge="docker:${c.name}"></span><span data-image-update-badge="${escapeAttr(c.name)}"></span>${imageUpdateSettingsChip(c.name, c.image)}</div>`;
+        const badgeRow = `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:3px;">${svcItems}${nodejsContainerBadgeHtml('docker', c.name, c.name)}<span data-update-badge="docker:${c.name}"></span><span data-image-update-badge="${escapeAttr(c.name)}"></span>${imageUpdateSettingsChip(c.name, c.image)}</div>`;
 
         return `<tr data-name="${c.name}">
             <td><strong>${c.name}</strong>${badgeRow}<span style="font-size:11px;color:var(--text-muted)">${c.id.substring(0, 12)}</span></td>
@@ -31665,6 +31670,7 @@ async function loadLxcContainers() {
         const [containersResp, statsResp] = await Promise.all([
             fetch(apiUrl('/api/containers/lxc')),
             fetch(apiUrl('/api/containers/lxc/stats')),
+            loadNodejsIsolatedInstalls(loadNodeId),
         ]);
 
         // Discard response if user switched to a different server/page
@@ -31769,7 +31775,7 @@ function renderLxcContainers(containers, stats) {
             return `<span style="display:inline-block;font-size:10px;padding:1px 6px;border-radius:3px;background:${sColor}22;color:${sColor};border:1px solid ${sColor}44;">${s.name}</span>`;
         }).join('') : '';
         const haBadge = c.ha_replica ? `<span title="WolfHA standby — a stopped replica kept in sync from its primary node. Promote it from the WolfHA page; do not start it by hand." style="display:inline-block;font-size:10px;padding:1px 6px;border-radius:3px;background:#22c55e22;color:#22c55e;border:1px solid #22c55e44;">HA standby</span>` : '';
-        const lxcBadgeRow = `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:3px;">${haBadge}${lxcSvcItems}<span data-update-badge="lxc:${c.name}"></span></div>`;
+        const lxcBadgeRow = `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:3px;">${haBadge}${lxcSvcItems}${nodejsContainerBadgeHtml('lxc', c.name, c.hostname || c.name)}<span data-update-badge="lxc:${c.name}"></span></div>`;
 
         return `<tr data-name="${escapeAttr(c.name)}">
             <td><strong>${c.hostname || c.name}</strong>${lxcBadgeRow}${c.hostname ? `<div style="font-size:11px;color:var(--text-muted);">CT ${c.name}</div>` : ''}</td>
@@ -50050,12 +50056,14 @@ function switchAppStoreTab(tab) {
     document.querySelectorAll('.appstore-tab-btn').forEach(b => b.classList.remove('active'));
     document.getElementById(`appstore-tab-${tab}`)?.classList.add('active');
 
+    const browseTab = document.getElementById('appstore-browse-tab');
+    const installedTab = document.getElementById('appstore-installed-tab');
     if (tab === 'browse') {
-        document.getElementById('appstore-browse-tab').style.display = '';
-        document.getElementById('appstore-installed-tab').style.display = 'none';
+        if (browseTab) browseTab.style.display = '';
+        if (installedTab) installedTab.style.display = 'none';
     } else {
-        document.getElementById('appstore-browse-tab').style.display = 'none';
-        document.getElementById('appstore-installed-tab').style.display = '';
+        if (browseTab) browseTab.style.display = 'none';
+        if (installedTab) installedTab.style.display = '';
         loadInstalledApps();
     }
 }
@@ -50085,10 +50093,14 @@ function getK8sNodeIds() {
     return ids;
 }
 
+let _appStoreInstallPrevFocus = null;
+let _appStoreInstallKeyHandler = null;
+
 function openAppStoreInstallModal(appId) {
+    const app = (appStoreApps || []).find(a => a.id === appId);
+    if (!app) return false;
     appStoreInstallAppId = appId;
-    const app = appStoreApps.find(a => a.id === appId);
-    if (!app) return;
+    _appStoreInstallPrevFocus = document.activeElement;
 
     document.getElementById('appstore-install-title').textContent = `Install ${app.name}`;
     document.getElementById('appstore-install-name').value = app.id.replace(/_/g, '-');
@@ -50177,10 +50189,54 @@ function openAppStoreInstallModal(appId) {
     const advDetails = document.getElementById('appstore-advanced-settings');
     if (advDetails) advDetails.removeAttribute('open');
 
-    // Show modal
+    // Show modal — ensure it sits directly under <body> so launching from
+    // another page (e.g. LXC / Docker) is never suppressed by a hidden ancestor.
     const modal = document.getElementById('appstore-install-modal');
+    if (!modal) return false;
+    if (modal.parentElement !== document.body) {
+        document.body.appendChild(modal);
+    }
+    if (!modal.dataset.wsBackdropWired) {
+        modal.dataset.wsBackdropWired = '1';
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) closeAppStoreInstallModal();
+        });
+    }
+    if (_appStoreInstallKeyHandler) {
+        document.removeEventListener('keydown', _appStoreInstallKeyHandler);
+    }
+    _appStoreInstallKeyHandler = (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeAppStoreInstallModal();
+            return;
+        }
+        if (e.key === 'Tab') {
+            const focusable = Array.from(modal.querySelectorAll(
+                'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+            )).filter(el => el.offsetParent !== null);
+            if (focusable.length === 0) return;
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+                e.preventDefault();
+                last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+                e.preventDefault();
+                first.focus();
+            }
+        }
+    };
+    document.addEventListener('keydown', _appStoreInstallKeyHandler);
     modal.style.display = 'flex';
-    setTimeout(() => modal.classList.add('active'), 10);
+    setTimeout(() => {
+        modal.classList.add('active');
+        const nameInput = document.getElementById('appstore-install-name');
+        if (nameInput && document.activeElement !== nameInput) {
+            try { nameInput.focus(); } catch (_) {}
+        }
+    }, 10);
+    return true;
 }
 
 function rebuildAppStoreTargets(app) {
@@ -50388,8 +50444,19 @@ async function populateAppStoreStorage() {
 
 function closeAppStoreInstallModal() {
     const modal = document.getElementById('appstore-install-modal');
-    modal.classList.remove('active');
-    setTimeout(() => modal.style.display = 'none', 200);
+    if (_appStoreInstallKeyHandler) {
+        document.removeEventListener('keydown', _appStoreInstallKeyHandler);
+        _appStoreInstallKeyHandler = null;
+    }
+    if (modal) {
+        modal.classList.remove('active');
+        setTimeout(() => { modal.style.display = 'none'; }, 200);
+    }
+    const prev = _appStoreInstallPrevFocus;
+    _appStoreInstallPrevFocus = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+        try { prev.focus(); } catch (_) {}
+    }
 }
 
 // Current deployment-mode choice inside the install modal. Reset
@@ -50879,13 +50946,66 @@ function appstoreInstalledUrl(installId, nodeId) {
 
 // ─── Isolated Node.js App shortcut & GitHub sync / repo settings ───
 
+const _nodejsIsolatedByNode = {};
+
+async function loadNodejsIsolatedInstalls(forNodeId) {
+    const key = forNodeId || 'self';
+    try {
+        const resp = await fetch(apiUrl('/api/appstore/installed'));
+        if (!resp.ok) return;
+        const data = await resp.json().catch(() => ({}));
+        const byContainer = {};
+        for (const it of (data.installed || [])) {
+            if (it.app_id === 'nodejs-isolated' && it.container_name) {
+                byContainer[`${it.target}:${it.container_name}`] = it;
+            }
+        }
+        _nodejsIsolatedByNode[key] = byContainer;
+    } catch (_) {
+        // Older nodes or transient errors should never break container listing
+    }
+}
+
+function nodejsContainerBadgeHtml(target, containerName, displayName) {
+    const key = (typeof currentNodeId !== 'undefined' && currentNodeId) ? currentNodeId : 'self';
+    const rec = _nodejsIsolatedByNode[key]?.[`${target}:${containerName}`];
+    if (!rec || !rec.install_id) return '';
+    const selfNode = (typeof allNodes !== 'undefined' ? allNodes : []).find(n => n.is_self);
+    const resolvedNodeId = (typeof currentNodeId !== 'undefined' && currentNodeId)
+        ? String(currentNodeId)
+        : (selfNode?.id || '');
+    const label = displayName || rec.app_name || containerName;
+    const jId = escapeAttr(JSON.stringify(rec.install_id));
+    const jNm = escapeAttr(JSON.stringify(label));
+    const jNode = escapeAttr(JSON.stringify(resolvedNodeId));
+    return `<span style="display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;">`
+        + `<span title="Hardened Isolated Node.js App" style="font-size:10px;padding:1px 6px;border-radius:3px;background:rgba(59,130,246,0.14);color:#60a5fa;border:1px solid rgba(59,130,246,0.35);">🛡️ Isolated Node.js</span>`
+        + `<button type="button" class="btn btn-sm" style="font-size:10px;padding:1px 6px;line-height:1.4;" onclick="nodejsSyncRepo(${jId}, ${jNm}, ${jNode})" title="Pull latest commit from GitHub, build, lock permissions &amp; restart">↻ Sync GitHub</button>`
+        + `<button type="button" class="btn btn-sm" style="font-size:10px;padding:1px 6px;line-height:1.4;" onclick="nodejsOpenRepoSettingsModal(${jId}, ${jNm}, ${jNode})" title="Configure GitHub repo, branch, PAT token &amp; update schedule">GitHub Repo</button>`
+        + `</span>`;
+}
+
 async function launchIsolatedNodeApp(preferredTarget) {
-    if (!Array.isArray(appStoreApps) || appStoreApps.length === 0) {
+    let app = Array.isArray(appStoreApps)
+        ? appStoreApps.find(a => a.id === 'nodejs-isolated')
+        : null;
+    if (!app) {
         await loadAppStoreApps();
+        app = Array.isArray(appStoreApps)
+            ? appStoreApps.find(a => a.id === 'nodejs-isolated')
+            : null;
+    }
+    if (!app) {
+        showToast(
+            'Could not load Isolated Node.js App template — ensure WolfStack has been upgraded and restarted on this node, then refresh.',
+            'error',
+            0
+        );
+        return;
     }
     const target = preferredTarget || 'lxc';
     appStoreInstallTarget = target;
-    openAppStoreInstallModal('nodejs-isolated');
+    if (!openAppStoreInstallModal('nodejs-isolated')) return;
 
     const hostSelect = document.getElementById('appstore-install-host');
     if (hostSelect && typeof currentNodeId !== 'undefined' && currentNodeId) {
