@@ -763,7 +763,7 @@ pub async fn api_coordinated_rotate(
             audit(&format!("ORCHESTRATE_BUSY operator={}", operator));
             return HttpResponse::Conflict().json(serde_json::json!({
                 "error": "another rotation is already in progress on this node — \
-                          wait for it to complete (check Settings → Security status), \
+                          wait for it to complete (check Fleet Security → Hardening → Credential audit), \
                           then retry"
             }));
         }

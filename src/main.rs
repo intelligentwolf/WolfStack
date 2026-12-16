@@ -959,7 +959,7 @@ async fn main() -> std::io::Result<()> {
         warn!("Cluster secret: this node is running on the BUILT-IN DEFAULT secret. \
                That value is a constant in the source, so any host that can reach this \
                node's inter-node port could authenticate as a cluster peer. Rotate to a \
-               per-install secret now — Settings → Security → Rotate cluster secret — \
+               per-install secret now — Fleet Security → Hardening → Credential audit — \
                especially if this node is network-reachable.");
     }
 
