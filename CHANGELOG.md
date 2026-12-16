@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.50.8: namespace OIDC sessions by provider and sub so SSO logins cannot collide with local accounts** _(2026-12-16 — [`039831f9`](https://github.com/intelligentwolf/WolfStack/commit/039831f90ff958eabc3731faf3dc151d56d5548f))_
 - **v25.50.7: in-place npm/yarn package upgrades no longer trigger false tampering alerts** _(2026-12-09 — [`8e614cbf`](https://github.com/intelligentwolf/WolfStack/commit/8e614cbfc426c016ee89d52783f738ceb460cd42))_
 - **v25.50.6: WolfHost installs current Roundcube/PrestaShop/Joomla, AppStore ISOs/images updated, weekly freshness check added** _(2026-12-07 — [`7de70f33`](https://github.com/intelligentwolf/WolfStack/commit/7de70f33fa509a8a16ba1ef7e0d8437eae5e8917))_
 - **v25.50.5: short-lived lxc-attach runs no longer trigger false /memfd:lxc-attach alerts** _(2026-12-05 — [`29dbc5f2`](https://github.com/intelligentwolf/WolfStack/commit/29dbc5f2376e6df539e73df6d9319bcc25c639f7))_
