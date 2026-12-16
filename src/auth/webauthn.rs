@@ -168,6 +168,17 @@ pub fn remove_credential(config: &mut WebAuthnConfig, credential_id: &str) -> Re
     Ok(removed)
 }
 
+/// Remove every passkey belonging to `username` (e.g. when the user is deleted).
+pub fn remove_user_credentials(config: &mut WebAuthnConfig, username: &str) -> Result<usize, String> {
+    let before = config.credentials.len();
+    config.credentials.retain(|c| c.username != username);
+    let removed = before - config.credentials.len();
+    if removed > 0 {
+        config.save()?;
+    }
+    Ok(removed)
+}
+
 // ═══════════════════════════════════════════════
 // ─── Ceremony state — in-memory, TTL'd ───
 // ═══════════════════════════════════════════════

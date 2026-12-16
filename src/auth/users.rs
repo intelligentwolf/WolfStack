@@ -183,6 +183,9 @@ impl UserStore {
     }
 
     pub fn add(&mut self, user: WolfUser) -> Result<(), String> {
+        if crate::auth::is_reserved_principal(&user.username) {
+            return Err(format!("Reserved username '{}'", user.username));
+        }
         if self.find(&user.username).is_some() {
             return Err(format!("User '{}' already exists", user.username));
         }
@@ -389,6 +392,9 @@ mod totp_qr_tests {
 
 /// Authenticate a WolfStack user (password check, no 2FA)
 pub fn authenticate_wolfstack_user(username: &str, password: &str) -> Option<WolfUser> {
+    if crate::auth::is_reserved_principal(username) {
+        return None;
+    }
     let store = UserStore::load();
     let user = store.find(username)?;
     if verify_password(password, &user.password_hash) {
@@ -414,5 +420,24 @@ mod password_roundtrip_tests {
         assert!(h.starts_with("$6$"), "expected sha512-crypt format, got {}", &h[..h.len().min(12)]);
         assert!(super::verify_password("test-password-123", &h), "fresh hash must verify");
         assert!(!super::verify_password("wrong-password", &h), "wrong password must fail");
+    }
+
+    #[test]
+    fn reserved_principals_cannot_be_added() {
+        for bad in ["cluster-node", "oidc:keycloak:admin", "apikey:prod"] {
+            let mut store = super::UserStore::default();
+            let err = store.add(super::WolfUser {
+                username: bad.into(),
+                password_hash: "$6$x$y".into(),
+                totp_secret: String::new(),
+                totp_enabled: false,
+                role: "admin".into(),
+                display_name: String::new(),
+                email: String::new(),
+                created_at: String::new(),
+                allowed_clusters: Vec::new(),
+            }).expect_err("reserved principal must be rejected");
+            assert!(err.contains("Reserved username"), "{}", err);
+        }
     }
 }

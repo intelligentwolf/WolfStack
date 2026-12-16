@@ -318,6 +318,8 @@ fn read_urandom(buf: &mut [u8]) -> Result<(), String> {
 /// OIDC Discovery document (subset of fields we need)
 #[derive(Debug, Deserialize)]
 struct DiscoveryDocument {
+    #[serde(default)]
+    issuer: Option<String>,
     authorization_endpoint: String,
     token_endpoint: String,
     #[allow(dead_code)]
@@ -430,12 +432,175 @@ pub async fn build_auth_url(
 // ─── Token Exchange ───
 // ═══════════════════════════════════════════════
 
+/// Validated OIDC subject identity derived from ID token claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIdentity {
+    /// Canonical session principal: `"oidc:{provider.id}:{sub}"`.
+    /// Contains `:`, which is forbidden in both `users.json` (`is_safe_name`)
+    /// and Linux `/etc/passwd` / `/etc/shadow`.
+    pub principal: String,
+    pub provider_id: String,
+    pub issuer: String,
+    pub sub: String,
+    /// Human-facing label for UI badge / logs ONLY (never authorization).
+    pub display_name: String,
+}
+
+/// Validate required OpenID Connect Core ID token claims (`nonce`, `sub`, `iss`,
+/// `aud`, `azp`, and `exp`) before trusting the token for session creation.
+pub fn validate_id_token_claims(
+    claims: &serde_json::Value,
+    provider: &OidcProvider,
+    expected_nonce: &str,
+    discovery_issuer: Option<&str>,
+    now_unix: u64,
+) -> Result<(), String> {
+    // Validate nonce to prevent token replay/substitution attacks.
+    let token_nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+    if expected_nonce.is_empty() || token_nonce != expected_nonce {
+        return Err(format!(
+            "OIDC nonce mismatch: expected '{}', got '{}' — possible token replay attack",
+            expected_nonce, token_nonce
+        ));
+    }
+
+    // Require a stable, bounded, control-char-free subject identifier.
+    let sub = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OIDC ID token missing required non-empty 'sub' claim".to_string())?;
+    if sub.len() > 255 || sub.chars().any(|c| c.is_control()) {
+        return Err("OIDC ID token 'sub' claim is invalid or exceeds 255 bytes".to_string());
+    }
+
+    // Issuer check: normalise trailing slashes because providers differ (e.g.
+    // Authentik includes a trailing slash while Keycloak/Okta omit it).
+    let expected_iss = provider.issuer_url.trim().trim_end_matches('/');
+    if let Some(di) = discovery_issuer {
+        let di_trimmed = di.trim().trim_end_matches('/');
+        if !di_trimmed.is_empty()
+            && !di_trimmed.contains("{tenantid}")
+            && di_trimmed != expected_iss
+        {
+            return Err(format!(
+                "OIDC discovery issuer mismatch: configured '{}', discovery reported '{}'",
+                expected_iss, di_trimmed
+            ));
+        }
+    }
+    let token_iss = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OIDC ID token missing required 'iss' claim".to_string())?;
+    if token_iss != expected_iss {
+        return Err(format!(
+            "OIDC issuer mismatch: expected '{}', got '{}'",
+            expected_iss, token_iss
+        ));
+    }
+
+    // Audience and optional authorized-party check.
+    let aud_matches = match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => s == &provider.client_id,
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str() == Some(provider.client_id.as_str())),
+        _ => false,
+    };
+    if !aud_matches {
+        return Err(format!(
+            "OIDC audience mismatch: token is not issued for client '{}'",
+            provider.client_id
+        ));
+    }
+    if let Some(azp_val) = claims.get("azp")
+        && azp_val.as_str() != Some(provider.client_id.as_str())
+    {
+        return Err(format!(
+            "OIDC authorized party (azp) mismatch: expected '{}'",
+            provider.client_id
+        ));
+    }
+
+    // Expiration check with 60-second clock-skew leeway.
+    let exp = claims
+        .get("exp")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })
+        .ok_or_else(|| "OIDC ID token missing required 'exp' claim".to_string())?;
+    let now_i64 = i64::try_from(now_unix).unwrap_or(i64::MAX);
+    if exp.saturating_add(60) <= now_i64 {
+        return Err("OIDC ID token has expired".to_string());
+    }
+
+    Ok(())
+}
+
+/// Derive a namespaced OIDC session principal (`"oidc:{provider.id}:{sub}"`) and
+/// non-authoritative display label from validated ID token claims.
+pub fn oidc_identity_from_claims(
+    provider: &OidcProvider,
+    claims: &serde_json::Value,
+) -> Result<OidcIdentity, String> {
+    let provider_id = provider.id.trim();
+    if provider_id.is_empty() || provider_id.chars().any(|c| c.is_control()) {
+        return Err("Invalid OIDC provider id".to_string());
+    }
+    let sub = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OIDC ID token missing required non-empty 'sub' claim".to_string())?;
+    if sub.len() > 255 || sub.chars().any(|c| c.is_control()) {
+        return Err("OIDC ID token 'sub' claim is invalid or exceeds 255 bytes".to_string());
+    }
+
+    let issuer = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&provider.issuer_url)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    let preferred = claims
+        .get("preferred_username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let verified_email = if claims.get("email_verified").and_then(|v| v.as_bool()) == Some(true) {
+        claims
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let raw_label = preferred.or(verified_email).unwrap_or(sub);
+
+    Ok(OidcIdentity {
+        principal: format!("oidc:{}:{}", provider_id, sub),
+        provider_id: provider_id.to_string(),
+        issuer,
+        sub: sub.to_string(),
+        display_name: format!("{} ({})", raw_label, provider.name),
+    })
+}
+
 /// Exchange an authorization code for ID token claims.
 ///
-/// Performs the token exchange at the provider's token_endpoint, then
-/// decodes the ID token (JWT) payload to extract claims. The ID token
-/// signature is NOT verified here — the code exchange itself authenticates
-/// the response (confidential client + PKCE + TLS).
+/// Performs the token exchange at the provider's token_endpoint, decodes
+/// the ID token (JWT) payload, and validates required claims (`nonce`, `sub`,
+/// `iss`, `aud`/`azp`, `exp`). The response is authenticated by direct HTTPS
+/// exchange with our `client_secret` and PKCE `code_verifier`.
 pub async fn exchange_code(
     provider: &OidcProvider,
     code: &str,
@@ -494,14 +659,17 @@ pub async fn exchange_code(
     // to the token_endpoint with our client_secret and PKCE verifier.
     let claims = decode_jwt_payload(id_token)?;
 
-    // Validate nonce to prevent token replay/substitution attacks
-    let token_nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
-    if token_nonce != pending.nonce {
-        return Err(format!(
-            "OIDC nonce mismatch: expected '{}', got '{}' — possible token replay attack",
-            pending.nonce, token_nonce
-        ));
-    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    validate_id_token_claims(
+        &claims,
+        provider,
+        &pending.nonce,
+        discovery.issuer.as_deref(),
+        now_unix,
+    )?;
 
     Ok(claims)
 }
@@ -772,5 +940,100 @@ mod tests {
         let claims = decode_jwt_payload(&jwt).expect("should decode");
         assert_eq!(claims["sub"], "user123");
         assert_eq!(claims["email"], "user@example.com");
+    }
+
+    #[test]
+    fn test_validate_id_token_claims_valid_and_rejections() {
+        let mut provider = test_provider("groups", vec!["admins"], vec!["viewers"]);
+        provider.issuer_url = "https://kc.example.com/realms/main".into();
+        provider.client_id = "wolfstack-client".into();
+
+        // Valid with trailing slash in discovery issuer and array aud + matching azp.
+        let valid = serde_json::json!({
+            "iss": "https://kc.example.com/realms/main/",
+            "sub": "9a7d5e21-0001",
+            "aud": ["wolfstack-client", "other-aud"],
+            "azp": "wolfstack-client",
+            "nonce": "nonce-123",
+            "exp": 2000
+        });
+        assert!(validate_id_token_claims(
+            &valid,
+            &provider,
+            "nonce-123",
+            Some("https://kc.example.com/realms/main/"),
+            1900,
+        ).is_ok());
+
+        // Missing or empty sub.
+        let no_sub = serde_json::json!({
+            "iss": "https://kc.example.com/realms/main",
+            "aud": "wolfstack-client",
+            "nonce": "nonce-123",
+            "exp": 2000
+        });
+        assert!(validate_id_token_claims(&no_sub, &provider, "nonce-123", None, 1900).is_err());
+
+        // Wrong issuer.
+        let mut bad_iss = valid.clone();
+        bad_iss["iss"] = serde_json::json!("https://evil.example.com/realms/main");
+        assert!(validate_id_token_claims(&bad_iss, &provider, "nonce-123", None, 1900).is_err());
+
+        // Wrong audience.
+        let mut bad_aud = valid.clone();
+        bad_aud["aud"] = serde_json::json!("different-client");
+        assert!(validate_id_token_claims(&bad_aud, &provider, "nonce-123", None, 1900).is_err());
+
+        // Wrong azp.
+        let mut bad_azp = valid.clone();
+        bad_azp["azp"] = serde_json::json!("different-client");
+        assert!(validate_id_token_claims(&bad_azp, &provider, "nonce-123", None, 1900).is_err());
+
+        // Expired past 60s leeway.
+        assert!(validate_id_token_claims(&valid, &provider, "nonce-123", None, 2060).is_err());
+
+        // Wrong nonce.
+        assert!(validate_id_token_claims(&valid, &provider, "other-nonce", None, 1900).is_err());
+    }
+
+    #[test]
+    fn test_oidc_identity_from_claims_isolates_principal_from_username_collision() {
+        let mut provider = test_provider("groups", vec!["admins"], vec!["viewers"]);
+        provider.id = "keycloak".into();
+        provider.name = "Keycloak".into();
+
+        // Attacker self-registers preferred_username="admin" and unverified email="admin@corp.com".
+        let claims = serde_json::json!({
+            "iss": "https://kc.example.com/realms/main",
+            "sub": "e1f2a3b4-5678",
+            "preferred_username": "admin",
+            "email": "admin@corp.com",
+            "email_verified": false
+        });
+        let id = oidc_identity_from_claims(&provider, &claims).expect("valid claims");
+        assert_eq!(id.principal, "oidc:keycloak:e1f2a3b4-5678");
+        assert_ne!(id.principal, "admin");
+        assert_eq!(id.display_name, "admin (Keycloak)");
+
+        // When preferred_username is absent and email_verified=false, email is NOT used for display_name.
+        let unverified = serde_json::json!({
+            "iss": "https://kc.example.com/realms/main",
+            "sub": "sub-uuid-999",
+            "email": "admin@corp.com",
+            "email_verified": false
+        });
+        let id2 = oidc_identity_from_claims(&provider, &unverified).expect("valid");
+        assert_eq!(id2.principal, "oidc:keycloak:sub-uuid-999");
+        assert_eq!(id2.display_name, "sub-uuid-999 (Keycloak)");
+
+        // Verified email is accepted for display_name when preferred_username is absent.
+        let verified = serde_json::json!({
+            "iss": "https://kc.example.com/realms/main",
+            "sub": "sub-uuid-999",
+            "email": "alice@corp.com",
+            "email_verified": true
+        });
+        let id3 = oidc_identity_from_claims(&provider, &verified).expect("valid");
+        assert_eq!(id3.display_name, "alice@corp.com (Keycloak)");
     }
 }

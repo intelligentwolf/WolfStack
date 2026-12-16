@@ -177,9 +177,24 @@ pub fn verify_target_admin(username: &str, password: &str) -> bool {
     false
 }
 
+/// True if `username` is a namespaced OIDC principal (`"oidc:<provider>:<sub >"`).
+pub fn is_oidc_principal(username: &str) -> bool {
+    username.starts_with("oidc:")
+}
+
+/// Principals that live outside local password/user stores (`users.json` and
+/// `/etc/passwd`) and must never be created as local users, match Linux
+/// accounts, register passkeys, or self-modify local user credentials.
+pub fn is_reserved_principal(username: &str) -> bool {
+    username == "cluster-node" || is_oidc_principal(username) || username.starts_with("apikey:")
+}
+
 /// Session-based admin resolution — the same rules as
 /// `verify_target_admin` but WITHOUT a password (the session cookie
 /// already proved identity at login):
+///   • Reserved principals (`cluster-node`, `oidc:...`, `apikey:...`) →
+///     NEVER resolved as local admins by name alone (OIDC admin status
+///     lives on `SessionInfo::source` via `session_info_is_admin`).
 ///   • WolfStack account → must have `role == "admin"`. Authoritative:
 ///     a same-named system account must not bypass the role check.
 ///   • Otherwise (Linux session user) → root or sudo/wheel member.
@@ -189,11 +204,47 @@ pub fn verify_target_admin(username: &str, password: &str) -> bool {
 /// bootstrap path that creates the first WolfStack users — keep
 /// working.
 pub fn session_user_is_admin(username: &str) -> bool {
+    if is_reserved_principal(username) {
+        return false;
+    }
     let store = users::UserStore::load();
     if let Some(u) = store.find(username) {
         return u.role == "admin";
     }
     linux_user_is_privileged(username)
+}
+
+/// Check whether a live `SessionInfo` holds administrator authority.
+/// Always denies read-only sessions; trusts OIDC admin verdicts only from
+/// `SessionSource::Oidc` (derived at login from IdP role mappings), and
+/// delegates local sessions to `session_user_is_admin`.
+pub fn session_info_is_admin(info: &SessionInfo) -> bool {
+    if info.read_only {
+        return false;
+    }
+    match &info.source {
+        SessionSource::Oidc { .. } => true,
+        SessionSource::Local => session_user_is_admin(&info.username),
+    }
+}
+
+/// True if `username` exists as a local account in `/etc/passwd`.
+/// Rejects reserved principals and names with `:`, `/`, or NUL.
+pub(crate) fn linux_user_exists(username: &str) -> bool {
+    if username.is_empty()
+        || is_reserved_principal(username)
+        || username.contains(':')
+        || username.contains('/')
+        || username.contains('\0')
+    {
+        return false;
+    }
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return false;
+    };
+    passwd
+        .lines()
+        .any(|line| line.split(':').next() == Some(username))
 }
 
 /// True if a Linux account is `root` or belongs to the `sudo` / `wheel`
@@ -652,6 +703,19 @@ pub fn validate_cluster_secret(provided: &str, expected: &str) -> bool {
 
 // Pure-Rust password hashing (replaces C libcrypt dependency)
 
+/// Origin of an authenticated session so OIDC identities stay isolated
+/// from local `users.json` and Linux system accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSource {
+    Local,
+    Oidc {
+        provider_id: String,
+        issuer: String,
+        sub: String,
+        display_name: String,
+    },
+}
+
 /// Active session
 struct Session {
     username: String,
@@ -662,6 +726,7 @@ struct Session {
     /// in users.json takes effect at the user's next login, never
     /// mid-session. (VolkSec report, 2026-09-09.)
     read_only: bool,
+    source: SessionSource,
 }
 
 /// What `SessionManager::validate_info` hands back for a live session.
@@ -669,6 +734,20 @@ struct Session {
 pub struct SessionInfo {
     pub username: String,
     pub read_only: bool,
+    pub source: SessionSource,
+}
+
+impl SessionInfo {
+    pub fn is_oidc(&self) -> bool {
+        matches!(self.source, SessionSource::Oidc { .. })
+    }
+
+    pub fn display_name(&self) -> &str {
+        match &self.source {
+            SessionSource::Oidc { display_name, .. } => display_name.as_str(),
+            SessionSource::Local => self.username.as_str(),
+        }
+    }
 }
 
 /// The ONE definition of which WolfStack user role is read-only.
@@ -693,11 +772,11 @@ impl SessionManager {
         }
     }
 
-    /// Create a new session for a user, returns the session token.
+    /// Create a new local session for a user, returns the session token.
     ///
     /// `read_only` is the caller's verdict on the authenticated identity
-    /// (`role_is_read_only(&user.role)` for a WolfStack-store or OIDC
-    /// user; `false` for a Linux account, which has no role). It is
+    /// (`role_is_read_only(&user.role)` for a WolfStack-store user;
+    /// `false` for a Linux account, which has no role). It is
     /// deliberately a required argument rather than a defaulted builder
     /// so no login path can forget to decide it.
     pub fn create_session(&self, username: &str, read_only: bool) -> String {
@@ -707,8 +786,28 @@ impl SessionManager {
             username: username.to_string(),
             created: Instant::now(),
             read_only,
+            source: SessionSource::Local,
         });
 
+        token
+    }
+
+    /// Create a new OIDC session bound to the validated `(provider, sub)`
+    /// principal rather than any colliding local username.
+    pub fn create_oidc_session(&self, identity: &oidc::OidcIdentity, read_only: bool) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut sessions = self.sessions.write().unwrap();
+        sessions.insert(token.clone(), Session {
+            username: identity.principal.clone(),
+            created: Instant::now(),
+            read_only,
+            source: SessionSource::Oidc {
+                provider_id: identity.provider_id.clone(),
+                issuer: identity.issuer.clone(),
+                sub: identity.sub.clone(),
+                display_name: identity.display_name.clone(),
+            },
+        });
         token
     }
 
@@ -728,6 +827,7 @@ impl SessionManager {
                 return Some(SessionInfo {
                     username: session.username.clone(),
                     read_only: session.read_only,
+                    source: session.source.clone(),
                 });
             }
         None
@@ -739,6 +839,12 @@ impl SessionManager {
         if let Some(_session) = sessions.remove(token) {
 
         }
+    }
+
+    /// Destroy all active sessions belonging to `username` (e.g. on account deletion).
+    pub fn destroy_user(&self, username: &str) {
+        let mut sessions = self.sessions.write().unwrap();
+        sessions.retain(|_, s| s.username != username);
     }
 
     /// Destroy every active session. Used by the fleet-wide
@@ -760,7 +866,11 @@ impl SessionManager {
 
 #[cfg(test)]
 mod read_only_session_tests {
-    use super::{role_is_read_only, SessionInfo, SessionManager};
+    use super::{
+        role_is_read_only, session_info_is_admin, session_user_is_admin, SessionInfo,
+        SessionManager, SessionSource,
+    };
+    use crate::auth::oidc::OidcIdentity;
 
     #[test]
     fn only_the_literal_admin_role_is_not_read_only() {
@@ -778,12 +888,51 @@ mod read_only_session_tests {
         let admin = mgr.create_session("alice", false);
         let viewer = mgr.create_session("bob", true);
         assert_eq!(mgr.validate_info(&admin),
-                   Some(SessionInfo { username: "alice".into(), read_only: false }));
+                   Some(SessionInfo { username: "alice".into(), read_only: false, source: SessionSource::Local }));
         assert_eq!(mgr.validate_info(&viewer),
-                   Some(SessionInfo { username: "bob".into(), read_only: true }));
+                   Some(SessionInfo { username: "bob".into(), read_only: true, source: SessionSource::Local }));
         // The username-only accessor still works for read-side callers.
         assert_eq!(mgr.validate(&viewer).as_deref(), Some("bob"));
         assert_eq!(mgr.validate_info("no-such-token"), None);
+    }
+
+    #[test]
+    fn oidc_sessions_keep_isolated_principal_and_admin_verdict() {
+        let mgr = SessionManager::new();
+        let id = OidcIdentity {
+            principal: "oidc:keycloak:uuid-1".into(),
+            provider_id: "keycloak".into(),
+            issuer: "https://kc.example.com/realms/main".into(),
+            sub: "uuid-1".into(),
+            display_name: "admin (Keycloak)".into(),
+        };
+        let viewer_tok = mgr.create_oidc_session(&id, true);
+        let admin_tok = mgr.create_oidc_session(&id, false);
+
+        // Name-based check must never treat an OIDC principal as local/Linux admin.
+        assert!(!session_user_is_admin("oidc:keycloak:admin"));
+        assert!(!session_user_is_admin("oidc:keycloak:root"));
+
+        let viewer_info = mgr.validate_info(&viewer_tok).unwrap();
+        assert!(viewer_info.is_oidc());
+        assert_eq!(viewer_info.display_name(), "admin (Keycloak)");
+        assert!(!session_info_is_admin(&viewer_info));
+
+        let admin_info = mgr.validate_info(&admin_tok).unwrap();
+        assert!(session_info_is_admin(&admin_info));
+
+        // Local viewer claiming read_only=true is never admin either.
+        let local_viewer = SessionInfo {
+            username: "root".into(),
+            read_only: true,
+            source: SessionSource::Local,
+        };
+        assert!(!session_info_is_admin(&local_viewer));
+
+        // destroy_user removes all sessions for that principal.
+        mgr.destroy_user("oidc:keycloak:uuid-1");
+        assert!(mgr.validate_info(&viewer_tok).is_none());
+        assert!(mgr.validate_info(&admin_tok).is_none());
     }
 }
 
