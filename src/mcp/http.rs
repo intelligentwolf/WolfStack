@@ -948,7 +948,7 @@ async fn revoke(req: HttpRequest, form: web::Form<RevokeForm>) -> HttpResponse {
 fn require_admin(req: &HttpRequest, state: &web::Data<AppState>) -> Result<String, HttpResponse> {
     let caller = crate::api::require_auth(req, state)?;
     // Only a signed-in admin: never an API key or a peer's cluster secret.
-    if caller.starts_with("apikey:") || caller == "cluster-node" || !crate::auth::session_user_is_admin(&caller) {
+    if caller.starts_with("apikey:") || caller == "cluster-node" || !crate::api::request_caller_is_admin(req, state, &caller) {
         return Err(HttpResponse::Forbidden().json(json!({ "error": "Only an administrator can manage MCP access." })));
     }
     Ok(caller)

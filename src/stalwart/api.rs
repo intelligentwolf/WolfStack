@@ -152,7 +152,7 @@ async fn health(req: HttpRequest, state: web::Data<AppState>, path: web::Path<St
 /// is logged.
 async fn admin_password(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let user = match require_auth(&req, &state) { Ok(u) => u, Err(e) => return e };
-    if !crate::api::caller_is_admin(&req, &user) {
+    if !crate::api::request_caller_is_admin(&req, &state, &user) {
         return HttpResponse::Forbidden().json(json!({ "error": "Only WolfStack administrators can view the Stalwart admin password." }));
     }
     let c = match load(&path.into_inner()) { Ok(c) => c, Err(e) => return e };
@@ -211,7 +211,7 @@ async fn create_account(req: HttpRequest, state: web::Data<AppState>, path: web:
     let user = match require_auth(&req, &state) { Ok(u) => u, Err(e) => return e };
     let c = match load(&path.into_inner()) { Ok(c) => c, Err(e) => return e };
     let n = body.into_inner();
-    if n.admin && !crate::api::caller_is_admin(&req, &user) {
+    if n.admin && !crate::api::request_caller_is_admin(&req, &state, &user) {
         return HttpResponse::Forbidden().json(json!({ "error": "Only WolfStack administrators can create Stalwart administrator accounts." }));
     }
     tracing::info!("stalwart: {} creates mailbox '{}' (admin: {}) in mail cluster '{}'", user, n.name, n.admin, c.id);

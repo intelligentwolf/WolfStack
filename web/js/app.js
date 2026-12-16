@@ -1320,21 +1320,45 @@ function showDangerConfirm(opts) {
 }
 
 /// Styled prompt dialog — returns a Promise<string|null>
-function showPrompt(message, title, defaultValue) {
+function showPrompt(message, title, defaultValue, inputType) {
     title = title || 'Input';
+    var prevFocused = document.activeElement;
     return new Promise(function (resolve) {
+        var settled = false;
+        function finish(val) {
+            if (settled) return;
+            settled = true;
+            document.removeEventListener('keydown', onEsc, true);
+            overlay.remove();
+            if (prevFocused && typeof prevFocused.focus === 'function') {
+                try { prevFocused.focus(); } catch (_) {}
+            }
+            resolve(val);
+        }
+        function onEsc(e) {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                finish(null);
+            }
+        }
+        document.addEventListener('keydown', onEsc, true);
         var overlay = document.createElement('div');
         overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);z-index:100000;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.15s ease';
         var modal = document.createElement('div');
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        var titleId = 'ws-prompt-title-' + Date.now();
+        modal.setAttribute('aria-labelledby', titleId);
         modal.style.cssText = 'background:var(--bg-card,#1e2028);border:1px solid var(--border-color,#2d2f3a);border-radius:12px;padding:24px 28px;max-width:480px;width:90%;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.5);color:var(--text-primary,#e4e4e7);font-family:inherit';
         var h = document.createElement('div');
+        h.id = titleId;
         h.style.cssText = 'font-size:15px;font-weight:600;margin-bottom:14px;color:var(--accent-light,#60a5fa);display:flex;align-items:center;gap:8px';
         h.textContent = title;
         var body = document.createElement('div');
         body.style.cssText = 'font-size:13px;line-height:1.6;color:var(--text-secondary,#a1a1aa);margin-bottom:12px';
         body.textContent = message;
         var input = document.createElement('input');
-        input.type = 'text';
+        input.type = inputType || 'text';
         input.className = 'form-control';
         input.value = defaultValue || '';
         input.style.cssText = 'width:100%;box-sizing:border-box;';
@@ -1350,10 +1374,10 @@ function showPrompt(message, title, defaultValue) {
         okBtn.style.cssText = 'background:var(--accent,#3b82f6);color:#fff;border:none;border-radius:6px;padding:8px 20px;cursor:pointer;font-size:13px;font-weight:500;transition:background 0.2s';
         okBtn.onmouseenter = function () { okBtn.style.background = 'var(--accent-light,#60a5fa)'; };
         okBtn.onmouseleave = function () { okBtn.style.background = 'var(--accent,#3b82f6)'; };
-        cancelBtn.onclick = function () { overlay.remove(); resolve(null); };
-        okBtn.onclick = function () { overlay.remove(); resolve(input.value); };
-        input.onkeydown = function (e) { if (e.key === 'Enter') { overlay.remove(); resolve(input.value); } };
-        overlay.onclick = function (e) { if (e.target === overlay) { overlay.remove(); resolve(null); } };
+        cancelBtn.onclick = function () { finish(null); };
+        okBtn.onclick = function () { finish(input.value); };
+        input.onkeydown = function (e) { if (e.key === 'Enter') { finish(input.value); } };
+        overlay.onclick = function (e) { if (e.target === overlay) { finish(null); } };
         btnWrap.appendChild(cancelBtn);
         btnWrap.appendChild(okBtn);
         modal.appendChild(h);
@@ -2094,11 +2118,12 @@ async function refreshTrustFooter() {
         const r = await fetch('/api/auth/check');
         if (r.ok) {
             const d = await r.json();
+            window._wsAuthInfo = d;
             if (d.authenticated && d.username) {
                 const wrap = document.getElementById('ws-trust-user');
                 const name = document.getElementById('ws-trust-user-name');
                 if (wrap && name) {
-                    name.textContent = d.username;
+                    name.textContent = d.display_name || d.username;
                     wrap.style.display = '';
                 }
             }
@@ -53883,10 +53908,17 @@ async function editUserClusters(username) {
 }
 
 async function changePassword(username) {
-    const newPass = await showPrompt('New password for "' + username + '":', 'Change password', '');
+    let currentPass = null;
+    if (window._wsAuthInfo && window._wsAuthInfo.read_only) {
+        currentPass = await showPrompt('Current password for "' + username + '":', 'Verify current password', '', 'password');
+        if (!currentPass) return;
+    }
+    const newPass = await showPrompt('New password for "' + username + '":', 'Change password', '', 'password');
     if (!newPass) return;
     try {
-        const resp = await fetch('/api/auth/users/' + encodeURIComponent(username) + '/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: newPass }) });
+        const payload = { password: newPass };
+        if (currentPass !== null) payload.current_password = currentPass;
+        const resp = await fetch('/api/auth/users/' + encodeURIComponent(username) + '/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         const data = await resp.json();
         if (data.success) { showToast('Password changed', 'success'); taskLog('Password changed: ' + username); }
         else showToast(data.error || 'Failed', 'error');

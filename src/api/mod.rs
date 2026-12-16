@@ -632,6 +632,26 @@ pub fn caller_is_admin(req: &HttpRequest, user: &str) -> bool {
     proxied && req.headers().get(PROXIED_ACTOR_ROLE_HEADER).and_then(|v| v.to_str().ok()) == Some("admin")
 }
 
+/// Session-aware admin check for live HTTP handlers.
+///
+/// Always trusts `SessionInfo::source` for cookie-authenticated sessions
+/// (so an OIDC admin passes even without a local `users.json` record, and
+/// an OIDC viewer whose name happens to match a local account never passes).
+/// Falls back to `caller_is_admin` for `"cluster-node"` proxied requests and
+/// rejects `"apikey:*"`.
+pub fn request_caller_is_admin(req: &HttpRequest, state: &web::Data<AppState>, user: &str) -> bool {
+    if user == "cluster-node" {
+        return caller_is_admin(req, user);
+    }
+    if user.starts_with("apikey:") {
+        return false;
+    }
+    if let Some(info) = get_session_token(req).and_then(|t| state.sessions.validate_info(&t)) {
+        return crate::auth::session_info_is_admin(&info);
+    }
+    crate::auth::session_user_is_admin(user)
+}
+
 /// The 403 every read-only refusal returns.
 pub fn read_only_forbidden(what: &str) -> HttpResponse {
     HttpResponse::Forbidden()
@@ -656,6 +676,15 @@ pub fn read_only_session_may(method: &actix_web::http::Method, path: &str, usern
     use actix_web::http::Method;
     if method.is_safe() {
         return true;
+    }
+    // OIDC viewer sessions have no local password/2FA/passkey account — only
+    // logout and per-user UI preferences are permitted mutations.
+    if crate::auth::is_oidc_principal(username) {
+        return matches!(
+            (method, path),
+            (&Method::POST, "/api/auth/logout")
+                | (&Method::POST | &Method::PATCH, "/api/user/preferences")
+        );
     }
     match (method, path) {
         // Ending the session, and per-user UI preferences.
@@ -733,6 +762,39 @@ mod read_only_gate_tests {
         assert!(!read_only_session_may(&Method::POST, "/api/auth/users/bob/clusters", "bob"));
         assert!(!read_only_session_may(&Method::POST, "/api/auth/users/bob", "bob"));
         assert!(!read_only_session_may(&Method::POST, "/api/auth/logout-all", "bob"));
+    }
+
+    #[test]
+    fn oidc_viewers_cannot_mutate_local_users_or_passkeys() {
+        let principal = "oidc:keycloak:sub-123";
+        assert!(read_only_session_may(&Method::GET, "/api/nodes", principal));
+        assert!(read_only_session_may(&Method::POST, "/api/auth/logout", principal));
+        assert!(read_only_session_may(&Method::POST, "/api/user/preferences", principal));
+        assert!(read_only_session_may(&Method::PATCH, "/api/user/preferences", principal));
+        // Password/email/2FA/passkeys are all refused for OIDC viewer sessions.
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/users/admin/password", principal));
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/users/oidc:keycloak:sub-123/password", principal));
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/users/admin/2fa/setup", principal));
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/passkey/register/start", principal));
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/passkey/register/finish", principal));
+        assert!(!read_only_session_may(&Method::DELETE, "/api/auth/passkeys/abc", principal));
+    }
+
+    #[test]
+    fn user_prefs_path_isolates_oidc_principals() {
+        let oidc_path = super::user_prefs_path("oidc:keycloak:sub1").expect("oidc path");
+        let local_lookalike = super::user_prefs_path("oidc_keycloak_sub1").expect("local path");
+        assert_ne!(oidc_path, local_lookalike);
+        assert!(oidc_path.contains("/user-prefs/oidc."));
+        assert!(oidc_path.ends_with(".json"));
+
+        // Long 250-char OIDC sub stays well within NAME_MAX (255).
+        let long_principal = format!("oidc:keycloak:{}", "a".repeat(250));
+        let long_path = super::user_prefs_path(&long_principal).expect("long oidc path");
+        let filename = std::path::Path::new(&long_path).file_name().unwrap().to_str().unwrap();
+        assert_eq!(filename.len(), "oidc.".len() + 32 + ".json".len());
+        assert!(super::user_prefs_path("cluster-node").is_none());
+        assert!(super::user_prefs_path("apikey:ci").is_none());
     }
 
     #[actix_web::test]
@@ -1138,10 +1200,12 @@ pub async fn login(req: HttpRequest, state: web::Data<AppState>, body: web::Json
             }
 
             state.login_limiter.clear_with(&client_ip, &body.username);
-            crate::auth::record_admin_ip(&client_ip);
             // The user's role decides whether this session may change
             // anything — see the read-only section near require_auth.
             let read_only = crate::auth::role_is_read_only(&user.role);
+            if !read_only {
+                crate::auth::record_admin_ip(&client_ip);
+            }
             let token = state.sessions.create_session(&body.username, read_only);
             let mut cookie = Cookie::build("wolfstack_session", &token)
                 .path("/")
@@ -2117,13 +2181,29 @@ pub async fn logout(req: HttpRequest, state: web::Data<AppState>) -> HttpRespons
 /// GET /api/auth/check — check if session is valid
 pub async fn auth_check(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     match require_auth(&req, &state) {
-        Ok(username) => HttpResponse::Ok().json(serde_json::json!({
-            "authenticated": true,
-            "username": username,
-            // Lets the dashboard show the read-only badge up front instead
-            // of the operator discovering it one refused action at a time.
-            "read_only": session_is_read_only(&req, &state),
-        })),
+        Ok(username) => {
+            let session_info = get_session_token(&req)
+                .and_then(|t| state.sessions.validate_info(&t));
+            let display_name = session_info
+                .as_ref()
+                .map(|s| s.display_name().to_string())
+                .unwrap_or_else(|| username.clone());
+            let auth_source = if session_info.as_ref().is_some_and(|s| s.is_oidc()) {
+                "oidc"
+            } else {
+                "local"
+            };
+            let read_only = session_info.as_ref().is_some_and(|s| s.read_only);
+            HttpResponse::Ok().json(serde_json::json!({
+                "authenticated": true,
+                "username": username,
+                "display_name": display_name,
+                "auth_source": auth_source,
+                // Lets the dashboard show the read-only badge up front instead
+                // of the operator discovering it one refused action at a time.
+                "read_only": read_only,
+            }))
+        }
         Err(_) => HttpResponse::Ok().json(serde_json::json!({
             "authenticated": false
         })),
@@ -2213,8 +2293,10 @@ pub struct PasskeyRegisterStartRequest {
 /// currently-logged-in user. Requires an existing session.
 pub async fn passkey_register_start(req: HttpRequest, state: web::Data<AppState>, body: web::Json<PasskeyRegisterStartRequest>) -> HttpResponse {
     let username = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
-    if username == "cluster-node" {
-        return HttpResponse::Forbidden().json(serde_json::json!({ "error": "Inter-node calls cannot register passkeys" }));
+    if crate::auth::is_reserved_principal(&username) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "Passkeys are only available for local user accounts"
+        }));
     }
     let (rp_id, origin) = match passkey_rp_origin(&req, &state) {
         Ok(p) => p, Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
@@ -2241,8 +2323,10 @@ pub struct PasskeyRegisterFinishRequest {
 /// POST /api/auth/passkey/register/finish — verify the attestation and persist the credential.
 pub async fn passkey_register_finish(req: HttpRequest, state: web::Data<AppState>, body: web::Json<PasskeyRegisterFinishRequest>) -> HttpResponse {
     let username = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
-    if username == "cluster-node" {
-        return HttpResponse::Forbidden().json(serde_json::json!({ "error": "Inter-node calls cannot register passkeys" }));
+    if crate::auth::is_reserved_principal(&username) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "Passkeys are only available for local user accounts"
+        }));
     }
     let (rp_id, origin) = match passkey_rp_origin(&req, &state) {
         Ok(p) => p, Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
@@ -2352,14 +2436,40 @@ pub async fn passkey_login_finish(req: HttpRequest, state: web::Data<AppState>, 
     let mut config = crate::auth::webauthn::WebAuthnConfig::load();
     match crate::auth::webauthn::finish_authentication(&mut config, &rp_id, &origin, &body.ceremony_id, &body.response) {
         Ok(username) => {
+            if crate::auth::is_reserved_principal(&username) {
+                state.login_limiter.record_failure(&client_ip);
+                return HttpResponse::Unauthorized().json(serde_json::json!({
+                    "success": false,
+                    "error": "Passkey cannot authenticate a reserved principal"
+                }));
+            }
+            // Verify the account still exists in an enabled auth backend:
+            // never default an unknown username to full-access Linux admin.
+            let auth_mode = crate::auth::users::AuthConfig::load().auth_mode;
+            let read_only = if let Some(u) = crate::auth::users::UserStore::load().find(&username) {
+                if auth_mode != "wolfstack" && auth_mode != "both" {
+                    state.login_limiter.record_failure(&client_ip);
+                    return HttpResponse::Unauthorized().json(serde_json::json!({
+                        "success": false,
+                        "error": "WolfStack user login is disabled"
+                    }));
+                }
+                crate::auth::role_is_read_only(&u.role)
+            } else if (auth_mode == "linux" || auth_mode == "both")
+                && crate::auth::linux_user_exists(&username)
+            {
+                false
+            } else {
+                state.login_limiter.record_failure(&client_ip);
+                return HttpResponse::Unauthorized().json(serde_json::json!({
+                    "success": false,
+                    "error": "Account not found"
+                }));
+            };
             state.login_limiter.clear(&client_ip);
-            crate::auth::record_admin_ip(&client_ip);
-            // A passkey is bound to a username; if that is a WolfStack-store
-            // user its role applies, otherwise it is a Linux account (full).
-            let read_only = crate::auth::users::UserStore::load()
-                .find(&username)
-                .map(|u| crate::auth::role_is_read_only(&u.role))
-                .unwrap_or(false);
+            if !read_only {
+                crate::auth::record_admin_ip(&client_ip);
+            }
             let token = state.sessions.create_session(&username, read_only);
             let mut cookie = Cookie::build("wolfstack_session", &token)
                 .path("/")
@@ -3349,7 +3459,7 @@ pub async fn list_users(req: HttpRequest, state: web::Data<AppState>) -> HttpRes
     // Admins see the full list; everyone else sees only their own
     // entry — a viewer session must not enumerate other users' email
     // addresses and 2FA posture (information disclosure).
-    let caller_is_admin = crate::auth::session_user_is_admin(&caller);
+    let caller_is_admin = request_caller_is_admin(&req, &state, &caller);
     let store = crate::auth::users::UserStore::load();
     let users: Vec<serde_json::Value> = store.users.iter()
         .filter(|u| caller_is_admin || u.username == caller)
@@ -3369,7 +3479,7 @@ pub async fn list_users(req: HttpRequest, state: web::Data<AppState>) -> HttpRes
 /// POST /api/auth/users — create a new WolfStack user
 pub async fn create_user(req: HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
-    if let Err(resp) = require_admin(&caller) { return resp; }
+    if let Err(resp) = require_admin(&req, &state, &caller) { return resp; }
 
     let username = body["username"].as_str().unwrap_or("").trim().to_string();
     let password = body["password"].as_str().unwrap_or("");
@@ -3378,6 +3488,9 @@ pub async fn create_user(req: HttpRequest, state: web::Data<AppState>, body: web
 
     if username.is_empty() || password.is_empty() {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "Username and password required"}));
+    }
+    if crate::auth::is_reserved_principal(&username) {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "Reserved username"}));
     }
     // Only the two documented roles. Any other string would be stored and
     // then treated as read-only by role_is_read_only — better to refuse a
@@ -3445,11 +3558,16 @@ pub async fn create_user(req: HttpRequest, state: web::Data<AppState>, body: web
 /// DELETE /api/auth/users/{username} — delete a WolfStack user
 pub async fn delete_user(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
-    if let Err(resp) = require_admin(&caller) { return resp; }
+    if let Err(resp) = require_admin(&req, &state, &caller) { return resp; }
     let username = path.into_inner();
     let mut store = crate::auth::users::UserStore::load();
     match store.remove(&username) {
         Ok(()) => {
+            state.sessions.destroy_user(&username);
+            let mut webauthn = crate::auth::webauthn::WebAuthnConfig::load();
+            if let Err(e) = crate::auth::webauthn::remove_user_credentials(&mut webauthn, &username) {
+                tracing::warn!("webauthn: failed to remove passkeys for deleted user '{}': {}", username, e);
+            }
             // End the user's MCP grants on this node now (other nodes refuse
             // them on the next request: the account no longer resolves).
             let u = username.clone();
@@ -3470,11 +3588,14 @@ pub async fn delete_user(req: HttpRequest, state: web::Data<AppState>, path: web
 /// Admin-or-self gate for per-user mutation endpoints (password,
 /// email, 2FA) — a viewer-role session must not be able to repoint
 /// another user's credentials (privilege escalation → account
-/// takeover). Admin-ness via `auth::session_user_is_admin`, which
-/// also recognises privileged LINUX sessions (root / sudo / wheel) —
-/// the bootstrap path that manages WolfStack users in the first place.
-fn require_admin_or_self(caller: &str, target: &str) -> Result<(), HttpResponse> {
-    if caller == target || crate::auth::session_user_is_admin(caller) {
+/// takeover). Reserved principals (`oidc:...`, `cluster-node`,
+/// `apikey:...`) have no local account and may never self-modify a
+/// local user entry.
+fn require_admin_or_self(req: &HttpRequest, state: &web::Data<AppState>, caller: &str, target: &str) -> Result<(), HttpResponse> {
+    if request_caller_is_admin(req, state, caller) {
+        return Ok(());
+    }
+    if caller == target && !crate::auth::is_reserved_principal(caller) {
         Ok(())
     } else {
         Err(HttpResponse::Forbidden().json(serde_json::json!({
@@ -3484,8 +3605,8 @@ fn require_admin_or_self(caller: &str, target: &str) -> Result<(), HttpResponse>
 }
 
 /// Admin-only gate (user create / delete).
-fn require_admin(caller: &str) -> Result<(), HttpResponse> {
-    if crate::auth::session_user_is_admin(caller) {
+fn require_admin(req: &HttpRequest, state: &web::Data<AppState>, caller: &str) -> Result<(), HttpResponse> {
+    if request_caller_is_admin(req, state, caller) {
         Ok(())
     } else {
         Err(HttpResponse::Forbidden().json(serde_json::json!({
@@ -3498,10 +3619,25 @@ fn require_admin(caller: &str) -> Result<(), HttpResponse> {
 pub async fn change_user_password(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>, body: web::Json<serde_json::Value>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
     let username = path.into_inner();
-    if let Err(resp) = require_admin_or_self(&caller, &username) { return resp; }
+    if let Err(resp) = require_admin_or_self(&req, &state, &caller, &username) { return resp; }
+    let caller_is_admin = request_caller_is_admin(&req, &state, &caller);
     let new_password = body["password"].as_str().unwrap_or("");
     if new_password.is_empty() {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "Password required"}));
+    }
+
+    let mut store = crate::auth::users::UserStore::load();
+    let Some(existing) = store.find(&username) else {
+        return HttpResponse::NotFound().json(serde_json::json!({"error": "User not found"}));
+    };
+    if !caller_is_admin {
+        let current_password = body["current_password"].as_str().unwrap_or("");
+        if current_password.is_empty() {
+            return HttpResponse::BadRequest().json(serde_json::json!({"error": "Current password required"}));
+        }
+        if !crate::auth::users::verify_password(current_password, &existing.password_hash) {
+            return HttpResponse::Forbidden().json(serde_json::json!({"error": "Current password is incorrect"}));
+        }
     }
 
     let password_hash = match crate::auth::users::hash_password(new_password) {
@@ -3509,7 +3645,6 @@ pub async fn change_user_password(req: HttpRequest, state: web::Data<AppState>, 
         Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
     };
 
-    let mut store = crate::auth::users::UserStore::load();
     match store.find_mut(&username) {
         Some(user) => {
             user.password_hash = password_hash;
@@ -3543,7 +3678,7 @@ pub async fn change_user_password(req: HttpRequest, state: web::Data<AppState>, 
 pub async fn change_user_email(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>, body: web::Json<serde_json::Value>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
     let username = path.into_inner();
-    if let Err(resp) = require_admin_or_self(&caller, &username) { return resp; }
+    if let Err(resp) = require_admin_or_self(&req, &state, &caller, &username) { return resp; }
     let email = body["email"].as_str().unwrap_or("").trim().to_string();
 
     if let Err(e) = validate_email_loose(&email) {
@@ -3593,7 +3728,7 @@ fn validate_email_loose(email: &str) -> Result<(), String> {
 pub async fn setup_2fa(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
     let username = path.into_inner();
-    if let Err(resp) = require_admin_or_self(&caller, &username) { return resp; }
+    if let Err(resp) = require_admin_or_self(&req, &state, &caller, &username) { return resp; }
     let store = crate::auth::users::UserStore::load();
     if store.find(&username).is_none() {
         return HttpResponse::NotFound().json(serde_json::json!({"error": "User not found"}));
@@ -3622,7 +3757,7 @@ pub async fn setup_2fa(req: HttpRequest, state: web::Data<AppState>, path: web::
 pub async fn confirm_2fa(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>, body: web::Json<serde_json::Value>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
     let username = path.into_inner();
-    if let Err(resp) = require_admin_or_self(&caller, &username) { return resp; }
+    if let Err(resp) = require_admin_or_self(&req, &state, &caller, &username) { return resp; }
     let code = body["code"].as_str().unwrap_or("");
     let secret = body["secret"].as_str().unwrap_or("");
 
@@ -3672,7 +3807,7 @@ pub async fn update_user_clusters(
     // session_user_is_admin also recognises privileged Linux sessions
     // (root/sudo/wheel) — the previous store-only lookup rejected them
     // even though they're the accounts that bootstrap WolfStack users.
-    if !crate::auth::session_user_is_admin(&caller) {
+    if !request_caller_is_admin(&req, &state, &caller) {
         return HttpResponse::Forbidden().json(serde_json::json!({
             "error": "Only admin users can change cluster access"
         }));
@@ -3707,7 +3842,7 @@ pub async fn update_user_clusters(
 pub async fn disable_2fa(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
     let username = path.into_inner();
-    if let Err(resp) = require_admin_or_self(&caller, &username) { return resp; }
+    if let Err(resp) = require_admin_or_self(&req, &state, &caller, &username) { return resp; }
     let mut store = crate::auth::users::UserStore::load();
     match store.find_mut(&username) {
         Some(user) => {
@@ -4023,7 +4158,7 @@ pub async fn get_join_token(req: HttpRequest, state: web::Data<AppState>) -> Htt
     // (pre-existing). The override + pending-one-time STATE is more sensitive
     // — it tells an attacker when a re-cluster window is open — so expose it
     // only to a local-admin session, never to cluster-node / api-key callers.
-    let local_admin = caller != "cluster-node" && !caller.starts_with("apikey:");
+    let local_admin = request_caller_is_admin(&req, &state, &caller);
     let mut out = serde_json::json!({
         "join_token": state.join_token,
         "cluster_fingerprint": crate::cluster_join::cluster_fingerprint(),
@@ -4048,7 +4183,10 @@ pub async fn rotate_join_token(req: HttpRequest, state: web::Data<AppState>) -> 
     // Local-admin only: a peer holding the cluster secret ("cluster-node")
     // or an API key must NOT be able to rotate another node's join token
     // remotely (it would disrupt legitimate joins to that node).
-    if caller == "cluster-node" || caller.starts_with("apikey:") {
+    if caller == "cluster-node"
+        || caller.starts_with("apikey:")
+        || !request_caller_is_admin(&req, &state, &caller)
+    {
         return HttpResponse::Forbidden().json(serde_json::json!({
             "error": "The join token can only be rotated by a local admin session on this node.",
         }));
@@ -8961,7 +9099,7 @@ pub async fn node_proxy(
         // require_operator_auth refuses on this header.
         if actor_read_only {
             builder = builder.header(PROXIED_ACTOR_ROLE_HEADER, "read-only");
-        } else if actor != "cluster-node" && crate::auth::session_user_is_admin(&actor) {
+        } else if actor != "cluster-node" && request_caller_is_admin(&req, &state, &actor) {
             // Admin-only handlers on the far node can't see this session;
             // see caller_is_admin.
             builder = builder.header(PROXIED_ACTOR_ROLE_HEADER, "admin");
@@ -31035,14 +31173,29 @@ pub async fn wolfflow_all_containers_exec(req: HttpRequest, state: web::Data<App
 // ─── User Preferences API ───
 
 fn user_prefs_path(username: &str) -> Option<String> {
-    // Sanitize username — no dots (prevents ../ traversal), no slashes
-    let safe: String = username.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    if safe.is_empty() || safe == "cluster-node" { return None; }
-    let path = format!("{}/user-prefs/{}.json", crate::paths::get().config_dir, safe);
-    // Verify the path is under the expected directory
+    if username.is_empty() || username == "cluster-node" || username.starts_with("apikey:") {
+        return None;
+    }
     let expected_dir = format!("{}/user-prefs/", crate::paths::get().config_dir);
+    let path = if crate::auth::is_oidc_principal(username) {
+        // Hash the OIDC principal and include a dot before the hex digest:
+        // local `safe` replaces dots with `_`, so an OIDC prefs file can
+        // never collide with a local account or exceed NAME_MAX.
+        let digest = ring::digest::digest(&ring::digest::SHA256, username.as_bytes());
+        let hex: String = digest.as_ref()[..16]
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        format!("{}oidc.{}.json", expected_dir, hex)
+    } else {
+        // Sanitize username — no dots (prevents ../ traversal), no slashes
+        let safe: String = username.chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if safe.is_empty() || safe == "cluster-node" { return None; }
+        format!("{}{}.json", expected_dir, safe)
+    };
+    // Verify the path is under the expected directory
     if !path.starts_with(&expected_dir) { return None; }
     Some(path)
 }
@@ -38776,7 +38929,7 @@ fn tamper_admin(req: &HttpRequest, state: &web::Data<AppState>) -> Result<String
             "error": "Only a signed-in administrator can change tamper protection."
         })));
     }
-    require_admin(&caller)?;
+    require_admin(req, state, &caller)?;
     Ok(caller)
 }
 
@@ -44826,7 +44979,9 @@ pub async fn oidc_login(
     match crate::auth::oidc::build_auth_url(&provider, &redirect_uri_base).await {
         Ok((auth_url, pending)) => {
             let csrf_state = pending.csrf_state.clone();
-            state.oidc_pending_flows.write().unwrap().insert(csrf_state, pending);
+            let mut flows = state.oidc_pending_flows.write().unwrap();
+            flows.retain(|_, f| f.created_at.elapsed() <= std::time::Duration::from_secs(600));
+            flows.insert(csrf_state, pending);
             HttpResponse::Found().append_header(("Location", auth_url)).finish()
         }
         Err(e) => {
@@ -44854,7 +45009,10 @@ pub async fn oidc_callback(
         flows.remove(&query.state)
     };
     let pending = match pending {
-        Some(p) => p,
+        Some(p) if p.created_at.elapsed() <= std::time::Duration::from_secs(600) => p,
+        Some(_) => return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Expired OIDC login flow — please try signing in again"
+        })),
         None => return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Invalid or expired OIDC state token"
         })),
@@ -44887,29 +45045,34 @@ pub async fn oidc_callback(
         }
     };
 
-    // Extract username from claims (preferred_username → email → sub)
-    let username = claims.get("preferred_username")
-        .or_else(|| claims.get("email"))
-        .or_else(|| claims.get("sub"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("oidc-user")
-        .to_string();
+    // Derive a namespaced (provider, sub) principal so an IdP user can never
+    // collide with or impersonate a local WolfStack / Linux account by name.
+    let identity = match crate::auth::oidc::oidc_identity_from_claims(&provider, &claims) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("OIDC identity rejected for provider '{}': {}", provider.id, e);
+            return HttpResponse::Unauthorized().json(serde_json::json!({ "error": e }));
+        }
+    };
 
     // Map IdP claims to a WolfStack role using the provider's role_claim + role_mappings
     let role = crate::auth::oidc::map_claims_to_role(&claims, &provider);
-    tracing::info!("OIDC login: user='{}', provider='{}', role='{}'", username, provider.id, role);
+    let read_only = crate::auth::role_is_read_only(&role);
+    tracing::info!(
+        "OIDC login: principal='{}', display='{}', provider='{}', role='{}'",
+        identity.principal, identity.display_name, provider.id, role
+    );
 
-    // Successful IdP login — protect this client IP from threat-intel
-    // enforcement, same as the password/passkey paths.
+    // Only protect client IPs on non-read-only admin logins.
     let oidc_client_ip = crate::netaddr::canonical_ip_str(
         &strip_port(req.connection_info().peer_addr().unwrap_or("")),
     ).into_owned();
-    crate::auth::record_admin_ip(&oidc_client_ip);
+    if !read_only {
+        crate::auth::record_admin_ip(&oidc_client_ip);
+    }
 
-    // Create session and set cookie. The IdP-mapped role is the ONLY
-    // place an OIDC user's role exists (they are not in users.json), so
-    // it must be recorded on the session or "viewer" means nothing.
-    let token = state.sessions.create_session(&username, crate::auth::role_is_read_only(&role));
+    // Bind the session to the namespaced OIDC identity and record the IdP-mapped role.
+    let token = state.sessions.create_oidc_session(&identity, read_only);
     let mut cookie = Cookie::build("wolfstack_session", &token)
         .path("/")
         .http_only(true)
@@ -50039,7 +50202,7 @@ pub(crate) fn sanitise_filename_part(raw: &str) -> String {
 /// so no cluster secret or credential can ride along.
 pub async fn diagnostics_collect(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     let caller = match require_auth(&req, &state) { Ok(u) => u, Err(resp) => return resp };
-    if !crate::auth::session_user_is_admin(&caller) {
+    if !request_caller_is_admin(&req, &state, &caller) {
         return HttpResponse::Forbidden().json(serde_json::json!({
             "error": "Only admin users can run diagnostics"
         }));
