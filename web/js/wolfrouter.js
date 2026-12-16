@@ -9404,7 +9404,10 @@
 
                   '<h4 style="margin:20px 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-muted);">Backends</h4>' +
                   '<div id="hp-upstreams">' + hpUpstreamsHtml(d.upstreams || []) + '</div>' +
-                  '<button class="btn btn-sm" onclick="hpAddUpstream()" style="margin-top:6px;">+ Backend</button>' +
+                  '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">' +
+                    '<button type="button" class="btn btn-sm btn-primary" onclick="hpPickFleetContainers()">+ Pick Fleet Container(s)</button>' +
+                    '<button type="button" class="btn btn-sm" onclick="hpAddUpstream()">+ Custom Backend URL</button>' +
+                  '</div>' +
                   '<div class="form-group" style="margin-top:10px;"><label>Load balancing</label>' +
                   '<select id="hp-lb" class="form-control" style="max-width:240px;">' +
                     '<option value="round_robin"' + (d.lb_strategy === 'round_robin' ? ' selected' : '') + '>Round robin</option>' +
@@ -9449,10 +9452,49 @@
             '<button class="btn btn-sm" onclick="this.parentElement.remove()" style="background:var(--danger);color:#fff;border:1px solid var(--danger);">−</button>' +
             '</div>';
     }
-    function hpAddUpstream() {
+    function hpAddUpstream(prefill) {
         const c = document.getElementById('hp-upstreams');
-        if (c) c.insertAdjacentHTML('beforeend', hpUpstreamRowHtml({ url: '', weight: 1, max_conns: 0 }));
+        if (!c) return;
+        const row = prefill || { url: '', weight: 1, max_conns: 0 };
+        c.insertAdjacentHTML('beforeend', hpUpstreamRowHtml(row));
     }
+    function hpPickFleetContainers() {
+        if (typeof window.wsOpenFleetContainerPickerModal !== 'function') {
+            if (typeof showToast === 'function') showToast('Container picker is still initialising — try again.', 'error');
+            return;
+        }
+        const checkedTarget = document.querySelector('[data-hp-target]:checked');
+        const lbNodeId = checkedTarget ? checkedTarget.value : '';
+        window.wsOpenFleetContainerPickerModal({
+            lbNodeId,
+            lbHostName: lbNodeId || 'selected target node(s)',
+            onSelect: (chosen) => {
+                const container = document.getElementById('hp-upstreams');
+                if (container) {
+                    const rows = container.querySelectorAll('[data-hp-upstream]');
+                    if (rows.length === 1) {
+                        const firstUrl = rows[0].querySelector('[data-hp-up-url]');
+                        if (firstUrl && !firstUrl.value.trim()) {
+                            rows[0].remove();
+                        }
+                    }
+                }
+                for (const item of chosen) {
+                    if (!item.address) continue;
+                    const port = item.port || 3000;
+                    hpAddUpstream({
+                        url: `http://${item.address}:${port}`,
+                        weight: 1,
+                        max_conns: 0,
+                    });
+                    if (item.warning && typeof showToast === 'function') {
+                        showToast(item.warning, 'warning', 0);
+                    }
+                }
+            },
+        });
+    }
+    window.hpPickFleetContainers = hpPickFleetContainers;
     // Edge-strategy dropdown changed — reset d.edge to a sensible
     // default for the new kind so stale fields from the previous
     // strategy don't bleed through, then re-render so the per-strategy
@@ -9586,9 +9628,9 @@
         hpReadDraftFromForm();
         const d = hpState.draft;
         if (!d) return;
-        if (!d.id) { alert('ID is required'); return; }
-        if (!d.server_names || !d.server_names.length) { alert('At least one server name'); return; }
-        if (!d.targets || !d.targets.length) { alert('Pick at least one target node'); return; }
+        if (!d.id) { if (typeof showToast === 'function') showToast('ID is required', 'error'); return; }
+        if (!d.server_names || !d.server_names.length) { if (typeof showToast === 'function') showToast('At least one server name is required', 'error'); return; }
+        if (!d.targets || !d.targets.length) { if (typeof showToast === 'function') showToast('Pick at least one target node', 'error'); return; }
         const isEdit = !!hpState.editing;
         const url = isEdit
             ? wrUrl('/api/router/http-proxies/' + encodeURIComponent(d.id))
@@ -9605,18 +9647,19 @@
                     showToast('Saved & applied' + ((data.apply_warnings || []).length ? ' (with warnings)' : ''), 'success');
                 }
                 if ((data.apply_warnings || []).length) {
-                    // Show warnings in an alert so the operator can't
-                    // miss them — covers things like "nginx not
-                    // installed on node-c".
-                    alert('Apply warnings:\n\n' + data.apply_warnings.join('\n'));
+                    if (typeof showModal === 'function') {
+                        showModal(data.apply_warnings.join('\n'), 'Apply Warnings');
+                    }
                 }
                 hpCloseEditor();
                 hpLoad();
             } else {
-                alert('Save failed: ' + (data.error || ('HTTP ' + resp.status)));
+                const msg = data.error || ('HTTP ' + resp.status);
+                if (typeof showModal === 'function') showModal(msg, 'Save Failed');
+                else if (typeof showToast === 'function') showToast('Save failed: ' + msg, 'error', 0);
             }
         } catch (e) {
-            alert('Save failed: ' + e.message);
+            if (typeof showToast === 'function') showToast('Save failed: ' + e.message, 'error', 0);
         }
     }
 
@@ -9628,7 +9671,6 @@
         if (!d) return;
         if (!hpState.editing) {
             if (typeof showToast === 'function') showToast('Save the site first, then click Get HTTPS certificate.', 'warning');
-            else alert('Save the site first, then request a certificate.');
             return;
         }
         if (!d.server_names || !d.server_names.length) {
@@ -9645,7 +9687,11 @@
                 || (e.DnsRoundRobin && e.DnsRoundRobin.dns_provider_id) || '';
         } catch (_) {}
         const how = dnsPid ? 'DNS-01 (via the configured DNS provider)' : 'HTTP-01 (port 80 must be reachable for these domains)';
-        if (!confirm('Request a Let’s Encrypt certificate for:\n\n' + d.server_names.join('\n') + '\n\nChallenge: ' + how + '\n\nThis takes about a minute.')) return;
+        const okCert = await wolfConfirm(
+            'Request a Let’s Encrypt certificate for:\n\n' + d.server_names.join('\n') + '\n\nChallenge: ' + how + '\n\nThis takes about a minute.',
+            'Request HTTPS Certificate'
+        );
+        if (!okCert) return;
         const btn = document.querySelector('button[onclick="hpRequestCert()"]');
         const prev = btn ? btn.innerHTML : '';
         if (btn) { btn.disabled = true; btn.textContent = 'Requesting certificate…'; }
@@ -9658,41 +9704,47 @@
             const data = await resp.json().catch(() => ({}));
             if (resp.ok) {
                 if (typeof showToast === 'function') showToast('Certificate issued & applied: ' + (data.cert_name || ''), 'success');
-                // Surface any nginx-apply warnings so a half-applied cert isn't silent.
-                if (data.apply_warnings && data.apply_warnings.length) {
-                    alert('Certificate issued, but applying the nginx config produced warnings:\n\n' + data.apply_warnings.join('\n'));
+                if (data.apply_warnings && data.apply_warnings.length && typeof showModal === 'function') {
+                    showModal(data.apply_warnings.join('\n'), 'Certificate Applied with Warnings');
                 }
                 hpCloseEditor();
                 hpLoad();
             } else {
                 const emailHint = (data.error && /email/i.test(data.error)) ? '\n\nTip: set a Let’s Encrypt email on the Certificates page first.' : '';
-                alert('Certificate request failed:\n\n' + (data.error || ('HTTP ' + resp.status)) + emailHint);
+                if (typeof showModal === 'function') {
+                    showModal((data.error || ('HTTP ' + resp.status)) + emailHint, 'Certificate Request Failed');
+                }
                 if (btn) { btn.disabled = false; btn.innerHTML = prev; }
             }
         } catch (e) {
-            alert('Certificate request failed: ' + e.message);
+            if (typeof showToast === 'function') showToast('Certificate request failed: ' + e.message, 'error', 0);
             if (btn) { btn.disabled = false; btn.innerHTML = prev; }
         }
     }
 
     async function hpDelete(id) {
-        if (!confirm('Delete HTTP proxy "' + id + '"?\n\nThe nginx config on every target node will be removed and the runtime reloaded. If the proxy uses a Hetzner/DigitalOcean Load Balancer or a Cloudflare Tunnel, those cloud resources will also be torn down.')) return;
+        const okDel = await wolfConfirm(
+            'Delete HTTP proxy "' + id + '"?\n\nThe nginx config on every target node will be removed and the runtime reloaded. If the proxy uses a Hetzner/DigitalOcean Load Balancer or a Cloudflare Tunnel, those cloud resources will also be torn down.',
+            'Delete HTTP Proxy',
+            { danger: true, okText: 'Delete' }
+        );
+        if (!okDel) return;
         try {
             const resp = await fetch(wrUrl('/api/router/http-proxies/' + encodeURIComponent(id)), { method: 'DELETE' });
             const data = await resp.json().catch(() => ({}));
             if (resp.ok) {
                 if (typeof showToast === 'function') showToast('Deleted & applied', 'success');
-                if (data.apply_warnings && data.apply_warnings.length) {
-                    // Surface any teardown warnings so the operator knows
-                    // exactly what (if anything) was left dangling.
-                    alert('Deleted, but with warnings:\n\n' + data.apply_warnings.join('\n'));
+                if (data.apply_warnings && data.apply_warnings.length && typeof showModal === 'function') {
+                    showModal(data.apply_warnings.join('\n'), 'Deleted with Warnings');
                 }
                 hpLoad();
             } else {
-                alert('Delete failed: ' + (data.error || ('HTTP ' + resp.status)));
+                const msg = data.error || ('HTTP ' + resp.status);
+                if (typeof showModal === 'function') showModal(msg, 'Delete Failed');
+                else if (typeof showToast === 'function') showToast('Delete failed: ' + msg, 'error', 0);
             }
         } catch (e) {
-            alert('Delete failed: ' + e.message);
+            if (typeof showToast === 'function') showToast('Delete failed: ' + e.message, 'error', 0);
         }
     }
 

@@ -19,12 +19,29 @@ pub use exec_target::ExecTarget;
 use serde::{Deserialize, Serialize};
 
 /// A site/vhost configuration entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteEntry {
     pub name: String,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets_summary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lb_method: Option<String>,
+    #[serde(default)]
+    pub ssl: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_ports: Vec<u16>,
+    /// True on Debian when `/etc/nginx/sites-enabled/<name>` is a regular file
+    /// rather than a symlink to `sites-available/<name>`.
+    #[serde(default)]
+    pub standalone_enabled_file: bool,
+    /// Number of `server {` blocks detected in the file (>1 means multi-vhost file).
+    #[serde(default)]
+    pub server_block_count: usize,
 }
 
 /// Result of a configuration test (nginx -t / apachectl configtest)

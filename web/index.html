@@ -5467,6 +5467,7 @@
                             <button onclick="setContainerView('docker','table')" class="view-toggle-btn" data-view="table" style="padding:4px 8px;border:none;background:none;cursor:pointer;font-size:14px;" title="Table view"><span class="ws-icon-clean-wrap" data-icon="menu"></span></button>
                             <button onclick="setContainerView('docker','card')" class="view-toggle-btn" data-view="card" style="padding:4px 8px;border:none;background:none;cursor:pointer;font-size:14px;" title="Card view">▦</button>
                         </div>
+                        <button class="btn btn-sm" onclick="launchIsolatedNodeApp('docker')" style="font-size:12px; background:var(--bg-tertiary); color:var(--text-primary); border:1px solid var(--accent);" title="Deploy a hardened, isolated container for a single Node.js application connected to GitHub">🛡️ + Isolated Node.js App</button>
                         <button class="btn btn-sm btn-primary" onclick="showDockerCreate()" style="font-size:12px;">+
                             Create Container</button>
                     </div>
@@ -5796,6 +5797,7 @@
                         <button class="btn btn-sm" onclick="generateTransferToken()"
                             style="font-size:12px; background:var(--bg-tertiary); color:var(--text-primary); border:1px solid var(--border);"><span class="ws-icon-clean-wrap" data-icon="key"></span>
                             Import Token</button>
+                        <button class="btn btn-sm" onclick="launchIsolatedNodeApp('lxc')" style="font-size:12px; background:var(--bg-tertiary); color:var(--text-primary); border:1px solid var(--accent);" title="Deploy a hardened, isolated container for a single Node.js application connected to GitHub">🛡️ + Isolated Node.js App</button>
                         <button class="btn btn-sm btn-primary" onclick="showLxcCreate()" style="font-size:12px;">+
                             Create Container</button>
                     </div>
