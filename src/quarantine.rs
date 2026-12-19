@@ -462,6 +462,10 @@ pub fn reconcile() {
 
 fn pids_for(t: &targets::Target, spec: KillSpec) -> Vec<u32> {
     let mut memfds = procs::MemfdVerifier::default();
+    let root = matches!(spec, KillSpec::EnvHooks | KillSpec::All)
+        .then(|| crate::predictive::intrusion::rootfs::RootFs::for_pid(t.init_pid))
+        .flatten();
+    let now = chrono::Utc::now().timestamp();
     t.pids.iter().copied().filter(|&p| p != t.init_pid && !targets::is_zombie(p)).filter(|&p| {
         let exe = std::fs::read_link(format!("/proc/{}/exe", p)).ok()
             .map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
@@ -471,7 +475,18 @@ fn pids_for(t: &targets::Target, spec: KillSpec) -> Vec<u32> {
             crate::security::MINER_PROCS.contains(&comm.trim())
         };
         let hooked = || std::fs::read(format!("/proc/{}/environ", p)).ok()
-            .is_some_and(|b| !crate::predictive::intrusion::hooks::hooks_in_environ(&b).is_empty());
+            .is_some_and(|b| {
+                use crate::predictive::intrusion::{bundler, hooks};
+                hooks::hooks_in_environ(&b).iter().any(|h| {
+                    h.refs.iter().any(|r| {
+                        hooks::judge(r, None) != hooks::Verdict::Packaged
+                            && !(h.var == "RUBYOPT"
+                                && root.as_ref().is_some_and(|rf| {
+                                    bundler::is_pristine_setup_offline(rf, &t.key, r, now)
+                                }))
+                    })
+                })
+            });
         match spec {
             KillSpec::None => false,
             KillSpec::Staging => staging(),

@@ -212,7 +212,7 @@ static HTTP: std::sync::LazyLock<Option<reqwest::blocking::Client>> = std::sync:
         .ok()
 });
 
-fn fetch_bytes(url: &str, cap: usize) -> Result<Vec<u8>, FetchErr> {
+pub(super) fn fetch_bytes(url: &str, cap: usize) -> Result<Vec<u8>, FetchErr> {
     use std::io::Read;
     let client = HTTP.as_ref().ok_or(FetchErr::Other("http client unavailable".into()))?;
     let resp = client.get(url).send().map_err(|e| FetchErr::Other(format!("GET {}: {}", url, e)))?;

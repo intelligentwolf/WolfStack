@@ -180,12 +180,35 @@ pub fn hooks_in_text(text: &str) -> Vec<Hook> {
 /// `VAR=value` records, proc(5)).
 pub fn hooks_in_environ(environ: &[u8]) -> Vec<Hook> {
     let mut out = Vec::new();
+    let mut rubylib: Option<&str> = None;
     for rec in environ.split(|b| *b == 0) {
         let Ok(s) = std::str::from_utf8(rec) else { continue };
         let Some((k, v)) = s.split_once('=') else { continue };
+        if k == "RUBYLIB" {
+            rubylib = Some(v);
+            continue;
+        }
         if let Some((_, flags)) = LOADER_VARS.iter().find(|(n, _)| *n == k)
             && let Some(refs) = loaded_refs(v, flags) {
             out.push(Hook { var: k.to_string(), value: v.to_string(), refs });
+        }
+    }
+    // When the Bundler lib path contains whitespace, Bundler sets
+    // `RUBYOPT=-rbundler/setup` and prepends the lib directory to `RUBYLIB`.
+    // Resolve solely against the first RUBYLIB entry so the verifier checks
+    // the exact directory Ruby loads from.
+    if let Some(first) = rubylib
+        .and_then(|v| v.split(':').next())
+        .filter(|s| !s.is_empty() && s.starts_with('/') && !s.split('/').any(|c| c == ".."))
+    {
+        let base = first.trim_end_matches('/');
+        for h in &mut out {
+            if h.var != "RUBYOPT" { continue; }
+            for r in &mut h.refs {
+                if r == "bundler/setup" || r == "bundler/setup.rb" {
+                    *r = format!("{}/{}", base, r);
+                }
+            }
         }
     }
     out
@@ -380,6 +403,33 @@ mod tests {
     fn ld_so_preload_lines() {
         assert_eq!(ld_so_preload_refs("# comment\n/lib/libsnoopy.so\n/usr/lib/a.so:/usr/lib/b.so\n"),
             vec!["/lib/libsnoopy.so".to_string(), "/usr/lib/a.so".to_string(), "/usr/lib/b.so".to_string()]);
+    }
+
+    #[test]
+    fn rubyopt_bare_bundler_setup_resolves_via_first_rubylib_entry() {
+        let env = b"RUBYOPT=-rbundler/setup\0RUBYLIB=/app/vendor/bundle/ruby/4.0.0/gems/bundler-4.1.1/lib:/other\0";
+        let h = hooks_in_environ(env);
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h[0].refs,
+            vec!["/app/vendor/bundle/ruby/4.0.0/gems/bundler-4.1.1/lib/bundler/setup".to_string()]
+        );
+
+        // An attacker prepending /tmp/evil resolves to /tmp/evil/bundler/setup (Hidden).
+        let evil = b"RUBYOPT=-rbundler/setup\0RUBYLIB=/tmp/evil:/app/vendor/bundle/ruby/4.0.0/gems/bundler-4.1.1/lib\0";
+        let h = hooks_in_environ(evil);
+        assert_eq!(h[0].refs, vec!["/tmp/evil/bundler/setup".to_string()]);
+        assert_eq!(judge(&h[0].refs[0], None), Verdict::Hidden);
+
+        // Empty or relative first entry leaves the bare ref untouched (Suspicious).
+        let empty = b"RUBYOPT=-rbundler/setup\0RUBYLIB=:/app/lib\0";
+        let h = hooks_in_environ(empty);
+        assert_eq!(h[0].refs, vec!["bundler/setup".to_string()]);
+        assert_eq!(judge(&h[0].refs[0], None), Verdict::Suspicious);
+
+        let traversal = b"RUBYOPT=-rbundler/setup\0RUBYLIB=/app/../tmp/evil\0";
+        let h = hooks_in_environ(traversal);
+        assert_eq!(h[0].refs, vec!["bundler/setup".to_string()]);
     }
 
     #[test]
