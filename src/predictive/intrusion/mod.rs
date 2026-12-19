@@ -32,6 +32,7 @@
 //! file, key, process image or port — so dismissing one card (e.g.
 //! "yes, that LD_PRELOAD is ours") never hides a different one.
 
+pub mod bundler;
 pub mod devservers;
 pub mod hooks;
 pub mod net;
@@ -394,8 +395,16 @@ fn scan_target(
 
     // ── one ownership query for everything this target needs ──
     let mut want: BTreeSet<String> = BTreeSet::new();
-    for (_, hs) in &file_hooks { for h in hs { for r in &h.refs { if r.starts_with('/') { want.insert(r.clone()); } } } }
-    for (h, _) in procs_found.env_hooks.values() { for r in &h.refs { if r.starts_with('/') { want.insert(r.clone()); } } }
+    let add_hook_want = |want: &mut BTreeSet<String>, var: &str, r: &str| {
+        if r.starts_with('/') {
+            want.insert(r.to_string());
+            if var == "RUBYOPT" && !r.ends_with(".rb") && !r.ends_with(".so") {
+                want.insert(format!("{}.rb", r));
+            }
+        }
+    };
+    for (_, hs) in &file_hooks { for h in hs { for r in &h.refs { add_hook_want(&mut want, &h.var, r); } } }
+    for (h, _) in procs_found.env_hooks.values() { for r in &h.refs { add_hook_want(&mut want, &h.var, r); } }
     for c in &candidates { want.insert(c.path.clone()); }
     if let Some(k) = &keys_cmd { want.insert(k.clone()); }
     let want_v: Vec<String> = want.into_iter().collect();
@@ -454,11 +463,30 @@ fn scan_target(
         for ft in [FT_MINER, FT_TMP_FILE] { facts.covered_targets.push((ft, t.key.clone())); }
     }
 
+    let hook_owned = |var: &str, r: &str| -> Option<bool> {
+        let direct = owned(r);
+        if direct != Some(true) && var == "RUBYOPT" && !r.ends_with(".rb") && !r.ends_with(".so") {
+            let with_rb = owned(&format!("{}.rb", r));
+            if with_rb == Some(true) { return Some(true); }
+        }
+        direct
+    };
+    let mut judge_hook_ref = |var: &str, r: &str| -> hooks::Verdict {
+        let v = hooks::judge(r, if r.starts_with('/') { hook_owned(var, r) } else { None });
+        if v != hooks::Verdict::Packaged
+            && var == "RUBYOPT"
+            && bundler::is_pristine_setup(root, &t.key, r, now, npm_deadline, npm_fetches)
+        {
+            return hooks::Verdict::Packaged;
+        }
+        v
+    };
+
     // ── loader hooks in files ──
     for (file, hs) in &file_hooks {
         for h in hs {
             let verdicts: Vec<(String, hooks::Verdict)> = h.refs.iter()
-                .map(|r| (r.clone(), hooks::judge(r, if r.starts_with('/') { owned(r) } else { None })))
+                .map(|r| (r.clone(), judge_hook_ref(&h.var, r)))
                 .collect();
             let worst = verdicts.iter().map(|(_, v)| *v).max().unwrap_or(hooks::Verdict::Suspicious);
             if worst == hooks::Verdict::Packaged { continue; }
@@ -466,7 +494,13 @@ fn scan_target(
                 ev_detail("Assignment", h.value.chars().take(160).collect::<String>(), h.value.clone())];
             for (r, v) in &verdicts {
                 let mut line = format!("{:?}", v);
-                if r.starts_with('/') && let Some(b) = root.read(r, 32 << 20) {
+                if r.starts_with('/')
+                    && let Some(b) = root.read(r, 32 << 20).or_else(|| {
+                        (h.var == "RUBYOPT" && !r.ends_with(".rb"))
+                            .then(|| root.read(&format!("{}.rb", r), 32 << 20))
+                            .flatten()
+                    })
+                {
                     let sha = sysfiles::sha256_hex(&b);
                     if let Some(k) = sysfiles::known_bad_hash(&sha) { line = format!("KNOWN ATTACK FILE: {}", k); }
                     line.push_str(&format!(" — sha256 {}", sha));
@@ -512,7 +546,7 @@ fn scan_target(
             .map(|r| (r.clone(), if declared_refs.contains(r) {
                 hooks::Verdict::Packaged
             } else {
-                hooks::judge(r, if r.starts_with('/') { owned(r) } else { None })
+                judge_hook_ref(&h.var, r)
             }))
             .collect();
         let worst = verdicts.iter().map(|(_, v)| *v).max().unwrap_or(hooks::Verdict::Suspicious);
