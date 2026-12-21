@@ -51,14 +51,118 @@ fn memfd_name(exe: &str) -> Option<&str> {
     exe.strip_prefix("/memfd:").map(|r| r.trim_end_matches(" (deleted)"))
 }
 
+/// Maximum historical package-owned SHA-256 hashes kept per binary path
+/// (so pre-upgrade long-lived memfd processes stay verified after an in-place
+/// `lxc-pve` upgrade without ever allowing arbitrary binaries).
+const MAX_MEMFD_HASH_HISTORY: usize = 16;
+
+#[cfg(not(test))]
+const MEMFD_HISTORY_PATH: &str = "/var/lib/wolfstack/verified-memfd.json";
+
+#[cfg(not(test))]
+static MEMFD_HISTORY: std::sync::LazyLock<
+    std::sync::Mutex<Option<std::collections::BTreeMap<String, Vec<String>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn merge_hash_history(history: &mut Vec<String>, current: &str, cap: usize) -> bool {
+    if !is_sha256_hex(current) || cap == 0 {
+        return false;
+    }
+    history.retain(|h| is_sha256_hex(h));
+    if history.first().map(|s| s.as_str()) == Some(current) && history.len() <= cap {
+        return false;
+    }
+    history.retain(|h| h != current);
+    history.insert(0, current.to_string());
+    history.truncate(cap);
+    true
+}
+
+fn load_memfd_history_from(
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(mut map) =
+        serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&body)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    map.retain(|k, v| {
+        v.retain(|h| is_sha256_hex(h));
+        v.truncate(MAX_MEMFD_HASH_HISTORY);
+        k.starts_with('/') && !v.is_empty()
+    });
+    map
+}
+
+fn store_memfd_history_to(
+    path: &std::path::Path,
+    map: &std::collections::BTreeMap<String, Vec<String>>,
+) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent);
+    }
+    let Ok(json) = serde_json::to_vec_pretty(map) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&json));
+    if written.is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(test)]
+fn record_verified_memfd_hash(_path: &str, current_hash: &str) -> Vec<String> {
+    vec![current_hash.to_string()]
+}
+
+#[cfg(not(test))]
+fn record_verified_memfd_hash(path: &str, current_hash: &str) -> Vec<String> {
+    let store_path = std::path::Path::new(MEMFD_HISTORY_PATH);
+    let (result, to_write) = {
+        let mut guard = MEMFD_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(|| load_memfd_history_from(store_path));
+        let entry = map.entry(path.to_string()).or_default();
+        let changed = merge_hash_history(entry, current_hash, MAX_MEMFD_HASH_HISTORY);
+        let result = entry.clone();
+        let snapshot = changed.then(|| map.clone());
+        (result, snapshot)
+    };
+    if let Some(snapshot) = to_write {
+        store_memfd_history_to(store_path, &snapshot);
+    }
+    result
+}
+
 /// Checks verifiable memfds ([`VERIFIED_MEMFD`]) against the host's
-/// package-owned originals. The expected hash of each original is worked
-/// out once per verifier (the ownership query streams the whole package
-/// database), and only when such a memfd is actually seen.
+/// package-owned originals (current hash plus previously-verified hashes
+/// for the same packaged path). The expected hashes of each original are
+/// worked out once per verifier (the ownership query streams the whole
+/// package database), and only when such a memfd is actually seen.
 #[derive(Default)]
 pub struct MemfdVerifier {
-    /// host path → SHA-256 of that file when a host package owns it.
-    expected: std::collections::HashMap<&'static str, Option<String>>,
+    /// host path → SHA-256 history (current first) when a host package owns it.
+    expected: std::collections::HashMap<&'static str, Option<Vec<String>>>,
 }
 
 enum MemfdVerdict {
@@ -68,15 +172,26 @@ enum MemfdVerdict {
 }
 
 impl MemfdVerifier {
+    fn expected_hashes(&mut self, path: &'static str) -> Option<&[String]> {
+        self.expected
+            .entry(path)
+            .or_insert_with(|| {
+                // Through /proc/1/root, like every other host read here.
+                let host = RootFs::for_pid(1)?;
+                let (_, owned) = super::pkgdb::owned(&host, "/", &[path.to_string()])?;
+                if !owned.contains(path) {
+                    return None;
+                }
+                let body = host.read(path, EXE_HASH_CAP as usize)?;
+                let current = super::sysfiles::sha256_hex(&body);
+                Some(record_verified_memfd_hash(path, &current))
+            })
+            .as_deref()
+    }
+
+    #[cfg(test)]
     fn expected_hash(&mut self, path: &'static str) -> Option<String> {
-        self.expected.entry(path).or_insert_with(|| {
-            // Through /proc/1/root, like every other host read here.
-            let host = RootFs::for_pid(1)?;
-            let (_, owned) = super::pkgdb::owned(&host, "/", &[path.to_string()])?;
-            if !owned.contains(path) { return None; }
-            let body = host.read(path, EXE_HASH_CAP as usize)?;
-            Some(super::sysfiles::sha256_hex(&body))
-        }).clone()
+        self.expected_hashes(path)?.first().cloned()
     }
 
     fn check(&mut self, pid: u32, exe: &str) -> MemfdVerdict {
@@ -84,15 +199,15 @@ impl MemfdVerifier {
         let Some(&(_, path)) = VERIFIED_MEMFD.iter().find(|(n, _)| *n == name) else {
             return MemfdVerdict::Unverified;
         };
-        // Hash the memfd executable BEFORE `expected_hash(path)`: the first
+        // Hash the memfd executable BEFORE `expected_hashes(path)`: the first
         // call in a scan streams the host package database (~50-500 ms), and
         // short-lived `lxc-attach` processes exit into a zombie meanwhile.
         let got = exe_sha256_checked(pid);
-        let Some(want) = self.expected_hash(path) else {
+        let Some(want) = self.expected_hashes(path) else {
             return MemfdVerdict::Unverified;
         };
         match got {
-            ExeHash::Hashed(h) if h == want => MemfdVerdict::Verified,
+            ExeHash::Hashed(h) if want.iter().any(|w| w == &h) => MemfdVerdict::Verified,
             ExeHash::Gone => MemfdVerdict::Exited,
             ExeHash::Hashed(_) | ExeHash::Unavailable => MemfdVerdict::Unverified,
         }
@@ -488,9 +603,9 @@ mod tests {
         assert_eq!(memfd_name(&exe), Some("lxc-attach"));
 
         let mut good = MemfdVerifier::default();
-        good.expected.insert("/usr/bin/lxc-attach", Some(crate::predictive::intrusion::sysfiles::sha256_hex(&src)));
+        good.expected.insert("/usr/bin/lxc-attach", Some(vec![crate::predictive::intrusion::sysfiles::sha256_hex(&src)]));
         let mut bad = MemfdVerifier::default();
-        bad.expected.insert("/usr/bin/lxc-attach", Some("0".repeat(64)));
+        bad.expected.insert("/usr/bin/lxc-attach", Some(vec!["0".repeat(64)]));
         let mut unowned = MemfdVerifier::default();
         unowned.expected.insert("/usr/bin/lxc-attach", None);
         let results = (good.is_verified(pid, &exe), staged_process(pid, &exe, &mut good),
@@ -534,7 +649,7 @@ mod tests {
         let _ = child.wait();
 
         let mut with_pkg = MemfdVerifier::default();
-        with_pkg.expected.insert("/usr/bin/lxc-attach", Some("a".repeat(64)));
+        with_pkg.expected.insert("/usr/bin/lxc-attach", Some(vec!["a".repeat(64)]));
         assert!(!with_pkg.is_verified(dead_pid, "/memfd:lxc-attach (deleted)"));
         assert!(staged_process(dead_pid, "/memfd:lxc-attach (deleted)", &mut with_pkg).is_none());
         assert_eq!(
@@ -571,5 +686,110 @@ mod tests {
         assert_eq!(check_exe_fs(zpid), ExeFs::Gone);
         assert!(exe_meta(zpid).is_none());
         assert!(proc_info(zpid, "", &[], true).is_none());
+    }
+
+    #[test]
+    fn merge_and_persist_memfd_hash_history_round_trips() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let mut hist = vec!["not-hex".to_string(), h1.clone(), h2.clone()];
+
+        assert!(merge_hash_history(&mut hist, &h3, 2));
+        assert_eq!(hist, vec![h3.clone(), h1.clone()]);
+        assert!(!merge_hash_history(&mut hist, &h3, 2));
+        assert!(!merge_hash_history(&mut hist, "BADHASH", 2));
+        assert!(merge_hash_history(&mut hist, &h1, 2));
+        assert_eq!(hist, vec![h1.clone(), h3.clone()]);
+
+        let base = std::env::temp_dir().join(format!(
+            "ws-memfd-hist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = base.join("verified-memfd.json");
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("/usr/bin/lxc-attach".to_string(), hist.clone());
+        map.insert("relative/path".to_string(), vec![h2.clone()]);
+        store_memfd_history_to(&path, &map);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = load_memfd_history_from(&path);
+        assert_eq!(loaded.get("/usr/bin/lxc-attach"), Some(&hist));
+        assert!(!loaded.contains_key("relative/path"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pre_upgrade_memfd_binary_stays_verified_after_package_upgrade() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let src = std::fs::read("/bin/sh").expect("sh binary");
+        let old_sh_hash = crate::predictive::intrusion::sysfiles::sha256_hex(&src);
+        let name = std::ffi::CString::new("lxc-attach").unwrap();
+        // SAFETY: valid C string; no MFD_CLOEXEC so child can exec /proc/self/fd/<fd>.
+        let raw = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        assert!(raw >= 0, "memfd_create");
+        // SAFETY: freshly created descriptor owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        std::io::Write::write_all(&mut std::fs::File::from(fd.try_clone().unwrap()), &src).unwrap();
+        let mut child = std::process::Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("exec memfd");
+        let _stdin = child.stdin.take();
+        let pid = child.id();
+        let exe = (0..200)
+            .find_map(|_| {
+                let e = std::fs::read_link(format!("/proc/{}/exe", pid))
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned();
+                if e.starts_with("/memfd:") {
+                    Some(e)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("child running from the memfd");
+
+        let mut upgraded = MemfdVerifier::default();
+        upgraded.expected.insert(
+            "/usr/bin/lxc-attach",
+            Some(vec![
+                "1b4163b864ec5807313f98e830d72528c78b7e9f7e7b5573a78048bf5e955948".to_string(),
+                old_sh_hash,
+            ]),
+        );
+        let mut unrelated = MemfdVerifier::default();
+        unrelated.expected.insert(
+            "/usr/bin/lxc-attach",
+            Some(vec![
+                "1b4163b864ec5807313f98e830d72528c78b7e9f7e7b5573a78048bf5e955948".to_string(),
+                "0".repeat(64),
+            ]),
+        );
+
+        let results = (
+            upgraded.is_verified(pid, &exe),
+            staged_process(pid, &exe, &mut upgraded),
+            unrelated.is_verified(pid, &exe),
+            staged_process(pid, &exe, &mut unrelated),
+        );
+        assert!(child.try_wait().unwrap().is_none(), "memfd child exited before hash check");
+        drop(_stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(results, (true, None, false, Some("memory (memfd)")));
     }
 }

@@ -122,6 +122,18 @@ struct Worker {
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
+/// File identity stamp of `/usr/bin/lxc-attach` (or `/bin/lxc-attach`) so
+/// long-lived watchers can rotate when `lxc-pve` / `lxc` is upgraded on disk.
+fn lxc_attach_file_stamp() -> Option<(u64, u64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    for p in ["/usr/bin/lxc-attach", "/bin/lxc-attach"] {
+        if let Ok(m) = std::fs::metadata(p) {
+            return Some((m.dev(), m.ino(), m.mtime(), m.len()));
+        }
+    }
+    None
+}
+
 /// Runtime state — held in `AppState.bruteforce`.
 pub struct BruteforceState {
     pub config: RwLock<BruteforceConfig>,
@@ -130,6 +142,8 @@ pub struct BruteforceState {
     /// Per-source hit counters since process start (for the dashboard).
     pub hits: RwLock<HashMap<String, u64>>,
     workers: Mutex<Vec<Worker>>,
+    lxc_attach_stamp: Mutex<Option<(u64, u64, i64, u64)>>,
+    binwatch_started: AtomicBool,
     limiter: Arc<LoginRateLimiter>,
 }
 
@@ -140,6 +154,8 @@ impl BruteforceState {
             sources: RwLock::new(Vec::new()),
             hits: RwLock::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
+            lxc_attach_stamp: Mutex::new(None),
+            binwatch_started: AtomicBool::new(false),
             limiter,
         })
     }
@@ -193,18 +209,44 @@ impl BruteforceState {
         let desired = self.discover();
         *self.sources.write().unwrap() = desired.clone();
 
-        let mut workers = self.workers.lock().unwrap();
-        for src in desired {
-            let alive = Arc::new(AtomicBool::new(true));
-            let child_pid = Arc::new(Mutex::new(None));
-            let w_alive = alive.clone();
-            let w_pid = child_pid.clone();
-            let state = self.clone();
+        *self.lxc_attach_stamp.lock().unwrap() = lxc_attach_file_stamp();
+        let has_workers = {
+            let mut workers = self.workers.lock().unwrap();
+            for src in desired {
+                let alive = Arc::new(AtomicBool::new(true));
+                let child_pid = Arc::new(Mutex::new(None));
+                let w_alive = alive.clone();
+                let w_pid = child_pid.clone();
+                let state = self.clone();
+                std::thread::Builder::new()
+                    .name("wolfstack-bruteforce".into())
+                    .spawn(move || worker_loop(src, state, w_alive, w_pid))
+                    .ok();
+                workers.push(Worker { alive, child_pid });
+            }
+            !workers.is_empty()
+        };
+
+        if has_workers && !self.binwatch_started.swap(true, Ordering::SeqCst) {
+            let weak = Arc::downgrade(self);
             std::thread::Builder::new()
-                .name("wolfstack-bruteforce".into())
-                .spawn(move || worker_loop(src, state, w_alive, w_pid))
+                .name("wolfstack-bruteforce-binwatch".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    let Some(st) = weak.upgrade() else { break };
+                    if st.workers.lock().unwrap().is_empty() {
+                        continue;
+                    }
+                    let now_stamp = lxc_attach_file_stamp();
+                    let prev_stamp = *st.lxc_attach_stamp.lock().unwrap();
+                    if now_stamp.is_some() && now_stamp != prev_stamp {
+                        tracing::info!(
+                            "bruteforce: lxc-attach binary changed on disk; rotating container log watchers"
+                        );
+                        st.apply();
+                    }
+                })
                 .ok();
-            workers.push(Worker { alive, child_pid });
         }
     }
 
@@ -272,6 +314,22 @@ fn worker_loop(
     let key = src.key();
     while alive.load(Ordering::Relaxed) {
         let mut cmd = build_command(&src);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            // SAFETY: async-signal-safe syscalls only (`prctl`, `getppid`, `_exit`)
+            // between fork and exec; closes the parent-exit race before PDEATHSIG arms.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
             Ok(c) => c,
             Err(_) => {
