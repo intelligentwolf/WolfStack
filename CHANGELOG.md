@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.51.3: keep pre-upgrade lxc-attach memfd processes verified across package upgrades, and rotate bruteforce log watchers** _(2026-12-21 — [`567301be`](https://github.com/intelligentwolf/WolfStack/commit/567301be556eeb1e8e340cd3ae1232893f176d00))_
 - **v25.51.2: verify RUBYOPT Bundler setup against rubygems.org to stop false-positive injection alerts** _(2026-12-19 — [`5db95fd3`](https://github.com/intelligentwolf/WolfStack/commit/5db95fd368dd0ce739eead11159c3f16ff784a3e))_
 - **v25.51.1: open Isolated Node.js App modal from LXC and Docker pages, and surface GitHub sync controls on containers** _(2026-12-16 — [`4eea44db`](https://github.com/intelligentwolf/WolfStack/commit/4eea44db615d327c26fe204037aad210fdddaa32))_
 - **v25.51.0: pick fleet containers, add multiple targets and sticky sessions in proxy setup, and deploy isolated Node.js apps synced from GitHub** _(2026-12-16 — [`fd89a85b`](https://github.com/intelligentwolf/WolfStack/commit/fd89a85b732910231dd8d8451fd9df15078c6378))_
