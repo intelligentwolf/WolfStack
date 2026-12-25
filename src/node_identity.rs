@@ -273,15 +273,27 @@ pub fn sign_for_host(dest_host: &str) -> Option<Vec<(&'static str, String)>> {
 }
 
 fn host_of_url(url: &str) -> String {
-    let after = url.find("://").map(|i| &url[i + 3..]).unwrap_or(url);
-    let hostport = after.split('/').next().unwrap_or(after);
-    if let Some(rest) = hostport.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest).to_string();
+    let trimmed = url.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\')) {
+            return String::new();
+        }
+        format!("https://{}", trimmed)
+    };
+    let parsed = match reqwest::Url::parse(&candidate) {
+        Ok(u) => u,
+        Err(_) => return String::new(),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return String::new();
     }
-    match hostport.rfind(':') {
-        Some(p) if !hostport[..p].contains(':') => hostport[..p].to_string(),
-        _ => hostport.to_string(),
-    }
+    parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string()
 }
 
 /// `-H` pairs for a shelled-out curl: the secret plus, when this node has
@@ -569,5 +581,7 @@ mod tests {
         assert_eq!(host_of_url("https://10.0.0.5:8553/api/x"), "10.0.0.5");
         assert_eq!(host_of_url("http://[fd00::1]:8554/api/x"), "fd00::1");
         assert_eq!(host_of_url("https://node.example:8553"), "node.example");
+        assert_eq!(host_of_url("https://10.0.0.5:x@attacker.example:8553/api/x"), "");
+        assert_eq!(host_of_url("https://0.0.0.0:x@10.250.9.3"), "");
     }
 }

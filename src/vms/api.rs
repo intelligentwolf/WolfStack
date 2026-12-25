@@ -1949,11 +1949,17 @@ async fn vm_migrate_external(
         .map(|c| super::manager::total_disk_bytes(&c))
         .filter(|b| *b > 0);
 
+    let target_url = body.target_url.clone();
+    if crate::api::build_external_urls(&target_url, "/api/storage/list").is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Invalid or disallowed target URL"
+        }));
+    }
+
     let tasks = state.migration_tasks.clone();
     let task_id = migration_create(&tasks);
     let tid = task_id.clone();
     let state_clone = state.clone();
-    let target_url = body.target_url.clone();
     let target_token = body.target_token.clone();
     let storage_val = body.storage.as_deref().unwrap_or("").to_string();
     let staging_dir = body.staging_dir.clone();
@@ -1977,24 +1983,39 @@ async fn vm_migrate_external(
         // would reject the import anyway. The transfer token is sent
         // for future-proofing if storage_list ever accepts it.
         let mut storage_body: Option<serde_json::Value> = None;
+        let mut preflight_reachable = false;
         let mut preflight_err = String::new();
         for url in &preflight_urls {
-            match preflight_client.get(url)
+            let is_cluster_url = crate::api::url_targets_cluster_node(&state_clone, url);
+            let mut rb = preflight_client.get(url)
                 .header("X-Transfer-Token", &target_token)
-                .peer_auth(state_clone.cluster_secret.clone())
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
+                .timeout(Duration::from_secs(10));
+            if is_cluster_url {
+                rb = rb.peer_auth(state_clone.cluster_secret.clone());
+            }
+            match rb.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     storage_body = resp.json::<serde_json::Value>().await.ok();
+                    preflight_reachable = true;
+                    break;
+                }
+                Ok(resp) if !is_cluster_url
+                    && !target_token.is_empty()
+                    && matches!(resp.status(), reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) =>
+                {
+                    // Older external targets do not accept X-Transfer-Token on
+                    // /api/storage/list yet; treat the HTTP response as proof
+                    // of reachability and let import-external authenticate with
+                    // the transfer token.
+                    let _ = resp.bytes().await;
+                    preflight_reachable = true;
                     break;
                 }
                 Ok(resp) => { preflight_err = format!("{}: HTTP {}", url, resp.status()); }
                 Err(e)   => { preflight_err = format!("{}: {}", url, e); }
             }
         }
-        if storage_body.is_none() {
+        if !preflight_reachable {
             migration_fail(&state_clone.migration_tasks, &tid,
                 &format!("Pre-flight check failed — cannot reach destination: {}", preflight_err));
             return;
@@ -2118,13 +2139,14 @@ async fn vm_migrate_external(
                 form = form.text("proxmox", "1".to_string());
             }
 
-            match client.post(import_url)
+            let mut rb = client.post(import_url)
                 .header("X-Transfer-Token", &target_token)
-                .peer_auth(state_clone.cluster_secret.clone())
                 .timeout(Duration::from_secs(3600))
-                .multipart(form)
-                .send()
-                .await
+                .multipart(form);
+            if crate::api::url_targets_cluster_node(&state_clone, import_url) {
+                rb = rb.peer_auth(state_clone.cluster_secret.clone());
+            }
+            match rb.send().await
             {
                 Ok(r) => {
                     super::manager::export_cleanup(archive_path.to_str().unwrap_or(""));

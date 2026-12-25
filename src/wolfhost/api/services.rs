@@ -19,7 +19,35 @@ pub async fn get(state: web::Data<Arc<AppState>>, path: web::Path<String>) -> Ht
 }
 
 pub async fn create(state: web::Data<Arc<AppState>>, body: web::Json<CreateServiceRequest>) -> HttpResponse {
-    let req = body.into_inner();
+    let mut req = body.into_inner();
+    if !req.domain.trim().is_empty() {
+        let norm = match crate::wolfhost::models::domain::normalize_and_validate_domain(&req.domain) {
+            Ok(d) => d,
+            Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+        };
+        {
+            let _claim_guard = state.domain_claim_lock.lock().await;
+            let existing_services = state.services.list().await;
+            let existing_domains = state.domains.list().await;
+            if crate::wolfhost::models::domain::check_domain_claim_conflict(
+                &norm,
+                &req.customer_id,
+                &existing_services,
+                &existing_domains,
+                None,
+                None,
+            )
+            .is_some()
+            {
+                return HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "Domain is already claimed or conflicts with an existing domain"
+                }));
+            }
+        }
+        req.domain = norm;
+    } else {
+        req.domain.clear();
+    }
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
 
@@ -110,10 +138,43 @@ pub async fn create(state: web::Data<Arc<AppState>>, body: web::Json<CreateServi
         expires_at,
     };
 
-    if let Err(e) = state.services.update_with(|items| {
+    let _claim_guard = state.domain_claim_lock.lock().await;
+    let existing_domains = state.domains.list().await;
+    enum SvcClaimError {
+        Conflict,
+        Store(String),
+    }
+    impl From<String> for SvcClaimError {
+        fn from(s: String) -> Self { Self::Store(s) }
+    }
+    let dom_check = service.domain.clone();
+    let cust_check = service.customer_id.clone();
+    match state.services.try_update_with(|items| -> Result<(), SvcClaimError> {
+        if !dom_check.is_empty()
+            && crate::wolfhost::models::domain::check_domain_claim_conflict(
+                &dom_check,
+                &cust_check,
+                items,
+                &existing_domains,
+                None,
+                None,
+            )
+            .is_some()
+        {
+            return Err(SvcClaimError::Conflict);
+        }
         items.push(service);
+        Ok(())
     }).await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e}));
+        Ok(()) => {}
+        Err(SvcClaimError::Conflict) => {
+            return HttpResponse::Conflict().json(serde_json::json!({
+                "error": "Domain is already claimed or conflicts with an existing domain"
+            }));
+        }
+        Err(SvcClaimError::Store(e)) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e}));
+        }
     }
 
     HttpResponse::Created().json(serde_json::json!({"id": service_id, "status": "created"}))
@@ -121,32 +182,73 @@ pub async fn create(state: web::Data<Arc<AppState>>, body: web::Json<CreateServi
 
 pub async fn update(state: web::Data<Arc<AppState>>, path: web::Path<String>, body: web::Json<UpdateServiceRequest>) -> HttpResponse {
     let id = path.into_inner();
-    let req = body.into_inner();
+    let mut req = body.into_inner();
+    let _claim_guard = state.domain_claim_lock.lock().await;
 
-    let result = state.services.update_with(|items| {
-        if let Some(s) = items.iter_mut().find(|s| s.id == id) {
-            if let Some(v) = req.domain { s.domain = v; }
-            if let Some(v) = req.status { s.status = v; }
-            if let Some(v) = req.billing_cycle { s.billing_cycle = v; }
-            if let Some(v) = req.plan_id { s.plan_id = v; }
-            if let Some(v) = req.server_node {
-                if v.is_empty() {
-                    // Clearing server_node means container was deleted — clear all container fields
-                    s.container_name.clear();
-                    s.container_ip.clear();
-                    s.host_ip.clear();
-                    s.host_hostname.clear();
-                    s.ftp_port = 0;
-                    s.home_dir.clear();
-                }
-                s.server_node = v;
-            }
+    if let Some(raw_domain) = req.domain.take() {
+        if raw_domain.trim().is_empty() {
+            req.domain = Some(String::new());
+        } else {
+            let norm = match crate::wolfhost::models::domain::normalize_and_validate_domain(&raw_domain) {
+                Ok(d) => d,
+                Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+            };
+            req.domain = Some(norm);
         }
+    }
+
+    let existing_domains = state.domains.list().await;
+    enum SvcUpdateError {
+        NotFound,
+        Conflict,
+        Store(String),
+    }
+    impl From<String> for SvcUpdateError {
+        fn from(s: String) -> Self { Self::Store(s) }
+    }
+
+    let result = state.services.try_update_with(|items| -> Result<(), SvcUpdateError> {
+        let idx = items.iter().position(|s| s.id == id).ok_or(SvcUpdateError::NotFound)?;
+        let owner_id = items[idx].customer_id.clone();
+        if let Some(ref norm) = req.domain
+            && !norm.is_empty()
+            && crate::wolfhost::models::domain::check_domain_claim_conflict(
+                norm,
+                &owner_id,
+                items,
+                &existing_domains,
+                Some(&id),
+                None,
+            )
+            .is_some()
+        {
+            return Err(SvcUpdateError::Conflict);
+        }
+        let s = &mut items[idx];
+        if let Some(v) = req.domain { s.domain = v; }
+        if let Some(v) = req.status { s.status = v; }
+        if let Some(v) = req.billing_cycle { s.billing_cycle = v; }
+        if let Some(v) = req.plan_id { s.plan_id = v; }
+        if let Some(v) = req.server_node {
+            if v.is_empty() {
+                // Clearing server_node means container was deleted — clear all container fields
+                s.container_name.clear();
+                s.container_ip.clear();
+                s.host_ip.clear();
+                s.host_hostname.clear();
+                s.ftp_port = 0;
+                s.home_dir.clear();
+            }
+            s.server_node = v;
+        }
+        Ok(())
     }).await;
 
     match result {
-        Ok(_) => HttpResponse::Ok().json(serde_json::json!({"status": "updated"})),
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
+        Ok(()) => HttpResponse::Ok().json(serde_json::json!({"status": "updated"})),
+        Err(SvcUpdateError::NotFound) => HttpResponse::NotFound().json(serde_json::json!({"error": "Service not found"})),
+        Err(SvcUpdateError::Conflict) => HttpResponse::Conflict().json(serde_json::json!({"error": "Domain is already claimed or conflicts with an existing domain"})),
+        Err(SvcUpdateError::Store(e)) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
     }
 }
 

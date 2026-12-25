@@ -15603,13 +15603,29 @@ pub enum VolumeMode {
     Skip,
 }
 
+fn apply_migration_curl_auth(
+    cmd: &mut Command,
+    url: &str,
+    cluster_secret: Option<&str>,
+    target_token: Option<&str>,
+) {
+    if let Some(secret) = cluster_secret {
+        for h in crate::node_identity::curl_headers_padded(secret, url) {
+            cmd.arg("-H").arg(h);
+        }
+    } else if let Some(tok) = target_token {
+        cmd.arg("-H").arg(format!("X-Transfer-Token: {}", tok));
+    }
+}
+
 /// POST the runtime spec to the destination ahead of the image.
 fn send_runtime_spec(
     target_url: &str,
     container: &str,
     spec: &DockerRuntimeSpec,
     include_mounts: bool,
-    cluster_secret: &str,
+    cluster_secret: Option<&str>,
+    target_token: Option<&str>,
 ) -> Result<(), String> {
     let payload = serde_json::json!({ "spec": spec, "include_mounts": include_mounts });
     let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
@@ -15619,20 +15635,17 @@ fn send_runtime_spec(
     );
     let mut last = String::from("no endpoint reachable");
     for url in &urls {
-        let auth_hdrs = crate::node_identity::curl_headers_padded(cluster_secret, url);
-        let out = Command::new("curl")
-            .args([
-                "-s", "-f", "-k",
-                "--connect-timeout", "5",
-                "--max-time", "30",     // a few KB of JSON; a real ceiling is fine here
-                "-X", "POST",
-                "-H", "Content-Type: application/json",
-                "-H", &auth_hdrs[0], "-H", &auth_hdrs[1], "-H", &auth_hdrs[2],
-                "-H", &auth_hdrs[3], "-H", &auth_hdrs[4], "-H", &auth_hdrs[5],
-                "--data-binary", &body,   // small and in memory already, not a file
-                url,
-            ])
-            .output();
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-s", "-f", "-k",
+            "--connect-timeout", "5",
+            "--max-time", "30",     // a few KB of JSON; a real ceiling is fine here
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+        ]);
+        apply_migration_curl_auth(&mut cmd, url, cluster_secret, target_token);
+        cmd.args(["--data-binary", &body, url]);
+        let out = cmd.output();
         match out {
             Ok(o) if o.status.success() => return Ok(()),
             Ok(o) => last = String::from_utf8_lossy(&o.stderr).trim().to_string(),
@@ -15661,7 +15674,8 @@ fn send_mount_data(
     target_url: &str,
     container: &str,
     mount: &MigrateMount,
-    cluster_secret: &str,
+    cluster_secret: Option<&str>,
+    target_token: Option<&str>,
     staging: &str,
 ) -> Result<(), String> {
     // (dir to tar from, entry to tar, query telling the far end how to restore)
@@ -15722,21 +15736,18 @@ fn send_mount_data(
     let mut last = String::from("no endpoint reachable");
     let mut ok = false;
     for url in &urls {
-        let auth_hdrs = crate::node_identity::curl_headers_padded(cluster_secret, url);
-        let o = Command::new("curl")
-            .args([
-                "-s", "-f", "-k",
-                "--connect-timeout", "5",
-                "--speed-limit", "1024",
-                "--speed-time", "60",
-                "-X", "POST",
-                "-H", "Content-Type: application/octet-stream",
-                "-H", &auth_hdrs[0], "-H", &auth_hdrs[1], "-H", &auth_hdrs[2],
-                "-H", &auth_hdrs[3], "-H", &auth_hdrs[4], "-H", &auth_hdrs[5],
-                "-T", &tar_path,      // stream — mount data is the big part
-                url,
-            ])
-            .output();
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-s", "-f", "-k",
+            "--connect-timeout", "5",
+            "--speed-limit", "1024",
+            "--speed-time", "60",
+            "-X", "POST",
+            "-H", "Content-Type: application/octet-stream",
+        ]);
+        apply_migration_curl_auth(&mut cmd, url, cluster_secret, target_token);
+        cmd.args(["-T", &tar_path, url]);
+        let o = cmd.output();
         match o {
             Ok(r) if r.status.success() => { ok = true; break; }
             Ok(r) => last = String::from_utf8_lossy(&r.stderr).trim().to_string(),
@@ -15762,7 +15773,8 @@ pub fn docker_migrate(
     container: &str,
     target_url: &str,
     _remove_source: bool,
-    cluster_secret: &str,
+    cluster_secret: Option<&str>,
+    target_token: Option<&str>,
     volume_mode: VolumeMode,
 ) -> Result<String, String> {
     // Validate container name to prevent path traversal in export path and URL
@@ -15816,7 +15828,7 @@ pub fn docker_migrate(
     // without its ports is still better than one that doesn't land at all —
     // but say so in the result rather than letting it pass silently.
     let mut warnings: Vec<String> = Vec::new();
-    if let Err(e) = send_runtime_spec(target_url, container, &spec, include_mounts, cluster_secret) {
+    if let Err(e) = send_runtime_spec(target_url, container, &spec, include_mounts, cluster_secret, target_token) {
         warnings.push(format!(
             "runtime config (ports, networks, mounts) could not be sent — the destination \
              will be created with defaults: {}", e
@@ -15826,7 +15838,7 @@ pub fn docker_migrate(
     // Step 3c: Volume data, only if the operator asked for it.
     if volume_mode == VolumeMode::Copy {
         for m in spec.copyable_mounts() {
-            if let Err(e) = send_mount_data(target_url, container, m, cluster_secret, &staging) {
+            if let Err(e) = send_mount_data(target_url, container, m, cluster_secret, target_token, &staging) {
                 warnings.push(format!("{} '{}' was not copied: {}", m.kind, m.source, e));
             }
         }
@@ -15840,29 +15852,22 @@ pub fn docker_migrate(
     let mut last_stderr = String::new();
 
     for import_url in &import_urls {
-        let auth_hdrs = crate::node_identity::curl_headers_padded(cluster_secret, import_url);
-        let output = Command::new("curl")
-            .args([
-                "-s", "-f", "-k",    // --fail + accept self-signed certs
-                "--connect-timeout", "5",
-                // No --max-time: a hard ceiling fails an otherwise healthy
-                // multi-GB transfer purely for being big (300s only covers
-                // ~1GB on a slow link). Abort on a STALL instead — under
-                // 1 KB/s for 60s means the peer is gone, at any size.
-                "--speed-limit", "1024",
-                "--speed-time", "60",
-                "-X", "POST",
-                "-H", "Content-Type: application/octet-stream",
-                "-H", &auth_hdrs[0], "-H", &auth_hdrs[1], "-H", &auth_hdrs[2],
-                "-H", &auth_hdrs[3], "-H", &auth_hdrs[4], "-H", &auth_hdrs[5],
-                // -T streams the file. `--data-binary @file` reads the WHOLE
-                // file into curl's memory first and dies with
-                // "option --data-binary: out of memory" on a large image, even
-                // with GBs free (RutgerDiehard, 2026-08-06).
-                "-T", &export_path,
-                import_url,
-            ])
-            .output();
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-s", "-f", "-k",    // --fail + accept self-signed certs
+            "--connect-timeout", "5",
+            // No --max-time: a hard ceiling fails an otherwise healthy
+            // multi-GB transfer purely for being big (300s only covers
+            // ~1GB on a slow link). Abort on a STALL instead — under
+            // 1 KB/s for 60s means the peer is gone, at any size.
+            "--speed-limit", "1024",
+            "--speed-time", "60",
+            "-X", "POST",
+            "-H", "Content-Type: application/octet-stream",
+        ]);
+        apply_migration_curl_auth(&mut cmd, import_url, cluster_secret, target_token);
+        cmd.args(["-T", &export_path, import_url]);
+        let output = cmd.output();
 
         match output {
             Ok(o) => {
