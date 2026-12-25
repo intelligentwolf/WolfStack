@@ -5745,7 +5745,7 @@ dependencies = [
 
 [[package]]
 name = "wolfstack"
-version = "25.51.5"
+version = "25.51.6"
 dependencies = [
  "actix-cors",
  "actix-files",
