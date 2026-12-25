@@ -4141,7 +4141,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://www.truenas.com/truenas-community-edition/".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.8/TrueNAS-SCALE-25.10.8.iso".into(),
+                iso_url: "https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.10/TrueNAS-SCALE-25.10.10.iso".into(),
                 memory_mb: 16384,
                 cores: 4,
                 disk_gb: 32,
@@ -4286,7 +4286,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             website: Some("https://alpinelinux.org".into()),
             docker: None, lxc: None, bare_metal: None,
             vm: Some(VmTarget {
-                iso_url: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-virt-3.25.0-x86_64.iso".into(),
+                iso_url: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-virt-3.25.1-x86_64.iso".into(),
                 memory_mb: 512,
                 cores: 1,
                 disk_gb: 4,
@@ -4866,7 +4866,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
             description: "Distributed search and analytics engine for all types of data".into(),
             website: Some("https://www.elastic.co/elasticsearch".into()),
             docker: Some(DockerTarget {
-                image: "docker.elastic.co/elasticsearch/elasticsearch:9.5.7".into(),
+                image: "docker.elastic.co/elasticsearch/elasticsearch:9.6.0".into(),
                 ports: vec!["9200:9200".into(), "9300:9300".into()],
                 env: vec![
                     "discovery.type=single-node".into(),
@@ -6934,7 +6934,7 @@ pub fn built_in_catalogue() -> Vec<AppManifest> {
                 setup_commands: vec![
                     "apt-get update && apt-get install -y curl git make gcc".into(),
                     // Arch-aware: the Go toolchain names releases amd64 / arm64.
-                    "A=$(uname -m); case $A in x86_64) A=amd64;; aarch64) A=arm64;; esac; curl -fsSL https://go.dev/dl/go1.27.4.linux-$A.tar.gz | tar -C /usr/local -xzf -".into(),
+                    "A=$(uname -m); case $A in x86_64) A=amd64;; aarch64) A=arm64;; esac; curl -fsSL https://go.dev/dl/go1.27.5.linux-$A.tar.gz | tar -C /usr/local -xzf -".into(),
                     "export PATH=$PATH:/usr/local/go/bin && git clone https://github.com/sipeed/picoclaw.git /opt/picoclaw".into(),
                     "cd /opt/picoclaw && export PATH=$PATH:/usr/local/go/bin && make deps && make build".into(),
                     "cp /opt/picoclaw/config/config.example.json /opt/picoclaw/config/config.json".into(),

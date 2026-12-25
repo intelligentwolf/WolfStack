@@ -337,6 +337,137 @@ pub struct SubnetRoute {
     pub operator_edited: bool,
 }
 
+impl SubnetRoute {
+    /// True when this entry was created by WolfNet cluster-gossip auto-apply
+    /// (`auto-wolfnet-*`). Such entries describe one specific consumer node's
+    /// path to a peer's `workload_subnets` and must never be replicated across
+    /// nodes.
+    pub fn is_auto_wolfnet_route(&self) -> bool {
+        self.id.starts_with("auto-wolfnet-")
+    }
+
+    /// True when this is a gossip-created route that the operator has not
+    /// manually edited/claimed (`!self.operator_edited`), so gossip still
+    /// owns its gateway tracking and retirement lifecycle.
+    #[allow(dead_code)]
+    pub fn is_gossip_managed_auto_route(&self) -> bool {
+        self.is_auto_wolfnet_route() && !self.operator_edited
+    }
+}
+
+/// Prepare a `RouterConfig` snapshot for cluster replication by stripping
+/// node-local gossip-generated `auto-wolfnet-*` subnet routes.
+pub fn prepare_config_for_replication(cfg: &RouterConfig) -> RouterConfig {
+    let mut out = cfg.clone();
+    out.subnet_routes.retain(|r| !r.is_auto_wolfnet_route());
+    out
+}
+
+/// Merge an incoming replicated `RouterConfig` into the receiving node's
+/// current config while preserving node-local state:
+///   1. Strips any incoming `auto-wolfnet-*` routes (protects upgraded nodes
+///      from un-upgraded peers during a rolling upgrade).
+///   2. Keeps this node's own valid local `auto-wolfnet-*` routes (dropping
+///      foreign `node_id` or self-loop gateway entries leaked by older
+///      versions), and disables any preserved auto-route shadowed by an
+///      enabled incoming operator route for the same CIDR on this node.
+///   3. Preserves per-node `zones.assignments` entries for any `node_id` key
+///      absent from `incoming.zones.assignments` (local auto-seeded zones
+///      never replicate, while explicit removals keep the outer key present
+///      with an empty map so intentional deletes still propagate).
+pub fn merge_received_config(
+    current: &RouterConfig,
+    mut incoming: RouterConfig,
+    self_node_id: &str,
+    self_wolfnet_ip: Option<&str>,
+) -> RouterConfig {
+    // 1. Never accept node-local gossip routes from a peer.
+    incoming.subnet_routes.retain(|r| !r.is_auto_wolfnet_route());
+
+    // 2. Preserve this node's own valid local auto-wolfnet-* routes.
+    let operator_routes: Vec<SubnetRoute> = incoming.subnet_routes.clone();
+    for r in &current.subnet_routes {
+        if !r.is_auto_wolfnet_route() {
+            continue;
+        }
+        let belongs_to_self = r.node_id.is_none() || r.node_id.as_deref() == Some(self_node_id);
+        let is_self_gateway = self_wolfnet_ip.is_some_and(|ip| ip == r.gateway);
+        if !belongs_to_self || is_self_gateway {
+            continue;
+        }
+        let mut preserved = r.clone();
+        if preserved.enabled {
+            let shadowed_by_operator = operator_routes.iter().any(|op| {
+                op.enabled
+                    && !op.is_auto_wolfnet_route()
+                    && op.subnet_cidr == preserved.subnet_cidr
+                    && (op.node_id.is_none()
+                        || preserved.node_id.is_none()
+                        || op.node_id == preserved.node_id)
+            });
+            if shadowed_by_operator {
+                preserved.enabled = false;
+                if !preserved.description.contains("auto-disabled") {
+                    preserved.description = format!(
+                        "{} (auto-disabled: duplicate of an operator-owned route for the same subnet, which takes precedence)",
+                        preserved.description
+                    );
+                }
+            }
+        }
+        incoming.subnet_routes.push(preserved);
+    }
+
+    // 3. Preserve per-node zone assignments for any node_id absent from incoming.
+    for (node_id, iface_map) in &current.zones.assignments {
+        if !incoming.zones.assignments.contains_key(node_id) {
+            incoming.zones.assignments.insert(node_id.clone(), iface_map.clone());
+        }
+    }
+
+    incoming
+}
+
+/// Return IDs of `auto-wolfnet-*` routes that should be purged from this node:
+///   1. Foreign `node_id` or gateway equal to this node's own WolfNet IP
+///      (pre-v25.51.4 replication leaks).
+///   2. Unedited auto-routes targeting default container bridges
+///      (`172.17.0.0/16`, `10.0.3.0/24`).
+///   3. Unedited auto-routes whose peer (`gateway`) has a polled
+///      `workload_subnets` snapshot that no longer advertises `subnet_cidr`.
+pub(crate) fn select_stale_auto_route_ids(
+    routes: &[SubnetRoute],
+    self_node_id: &str,
+    local_wn_ip: Option<&str>,
+    advertised_by_gateway: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> std::collections::HashSet<String> {
+    let mut stale = std::collections::HashSet::new();
+    for r in routes {
+        if !r.is_auto_wolfnet_route() {
+            continue;
+        }
+        let foreign_node = r.node_id.as_deref().is_some_and(|nid| nid != self_node_id);
+        let self_gateway = local_wn_ip.is_some_and(|ip| ip == r.gateway);
+        if foreign_node || self_gateway {
+            stale.insert(r.id.clone());
+            continue;
+        }
+        if r.operator_edited {
+            continue;
+        }
+        if is_default_bridge_cidr(&r.subnet_cidr) {
+            stale.insert(r.id.clone());
+            continue;
+        }
+        if let Some(peer_cidrs) = advertised_by_gateway.get(&r.gateway)
+            && !peer_cidrs.contains(&r.subnet_cidr)
+        {
+            stale.insert(r.id.clone());
+        }
+    }
+    stale
+}
+
 /// Firewall rule action.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -2851,6 +2982,7 @@ pub fn enable_subnet_route_forwarding(route: &SubnetRoute) -> Result<(), String>
         let mut check_args: Vec<&str> = vec!["-C", "FORWARD"];
         check_args.extend_from_slice(rule);
         let exists = Command::new("iptables")
+            .arg("-w").arg("5")
             .args(&check_args)
             .output()
             .map(|o| o.status.success())
@@ -2859,6 +2991,7 @@ pub fn enable_subnet_route_forwarding(route: &SubnetRoute) -> Result<(), String>
             let mut add_args: Vec<&str> = vec!["-I", "FORWARD"];
             add_args.extend_from_slice(rule);
             let out = Command::new("iptables")
+                .arg("-w").arg("5")
                 .args(&add_args)
                 .output()
                 .map_err(|e| format!("iptables FORWARD insert exec failed: {}", e))?;
@@ -2878,13 +3011,13 @@ pub fn enable_subnet_route_forwarding(route: &SubnetRoute) -> Result<(), String>
     //    IP for the new source. -d <subnet> scopes the rule so we never
     //    masquerade unrelated traffic.
     let masq_check = Command::new("iptables")
-        .args(["-t", "nat", "-C", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+        .args(["-w", "5", "-t", "nat", "-C", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !masq_check {
         let out = Command::new("iptables")
-            .args(["-t", "nat", "-A", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+            .args(["-w", "5", "-t", "nat", "-A", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
             .output()
             .map_err(|e| format!("iptables MASQUERADE exec failed: {}", e))?;
         if !out.status.success() {
@@ -2936,6 +3069,7 @@ pub(crate) fn ensure_raw_wolfnet_accept(bin: &str, wn_iface: &str, cidr: &str, m
     let mut check: Vec<&str> = vec!["-t", "raw", "-C", "PREROUTING"];
     check.extend_from_slice(&rule);
     let exists = Command::new(bin)
+        .arg("-w").arg("5")
         .args(&check)
         .output()
         .map(|o| o.status.success())
@@ -2946,6 +3080,7 @@ pub(crate) fn ensure_raw_wolfnet_accept(bin: &str, wn_iface: &str, cidr: &str, m
     let mut add: Vec<&str> = vec!["-t", "raw", "-I", "PREROUTING", "1"];
     add.extend_from_slice(&rule);
     let out = Command::new(bin)
+        .arg("-w").arg("5")
         .args(&add)
         .output()
         .map_err(|e| format!("{} raw PREROUTING insert exec failed: {}", bin, e))?;
@@ -2969,7 +3104,7 @@ pub(crate) fn remove_raw_wolfnet_accept(bin: &str, wn_iface: &str, cidr: &str, m
     for _ in 0..16 {
         let mut del: Vec<&str> = vec!["-t", "raw", "-D", "PREROUTING"];
         del.extend_from_slice(&rule);
-        let out = Command::new(bin).args(&del).output();
+        let out = Command::new(bin).arg("-w").arg("5").args(&del).output();
         match out {
             Ok(o) if o.status.success() => continue, // may be a duplicate
             _ => break,
@@ -3125,6 +3260,7 @@ pub fn enable_subnet_route_forwarding_v6(route: &SubnetRoute) -> Result<(), Stri
         let mut check_args: Vec<&str> = vec!["-C", "FORWARD"];
         check_args.extend_from_slice(rule);
         let exists = Command::new("ip6tables")
+            .arg("-w").arg("5")
             .args(&check_args)
             .output()
             .map(|o| o.status.success())
@@ -3133,6 +3269,7 @@ pub fn enable_subnet_route_forwarding_v6(route: &SubnetRoute) -> Result<(), Stri
             let mut add_args: Vec<&str> = vec!["-I", "FORWARD"];
             add_args.extend_from_slice(rule);
             let out = Command::new("ip6tables")
+                .arg("-w").arg("5")
                 .args(&add_args)
                 .output()
                 .map_err(|e| format!("ip6tables FORWARD insert exec failed: {}", e))?;
@@ -3147,13 +3284,13 @@ pub fn enable_subnet_route_forwarding_v6(route: &SubnetRoute) -> Result<(), Stri
     }
 
     let masq_check = Command::new("ip6tables")
-        .args(["-t", "nat", "-C", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+        .args(["-w", "5", "-t", "nat", "-C", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !masq_check {
         let out = Command::new("ip6tables")
-            .args(["-t", "nat", "-A", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+            .args(["-w", "5", "-t", "nat", "-A", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
             .output()
             .map_err(|e| format!("ip6tables MASQUERADE exec failed: {}", e))?;
         if !out.status.success() {
@@ -3197,7 +3334,7 @@ pub fn disable_subnet_route_forwarding_v6(route: &SubnetRoute) -> Result<(), Str
         for _ in 0..16 {
             let mut args: Vec<&str> = vec!["-D", "FORWARD"];
             args.extend_from_slice(rule);
-            let out = Command::new("ip6tables").args(&args).output();
+            let out = Command::new("ip6tables").arg("-w").arg("5").args(&args).output();
             match out {
                 Ok(o) if o.status.success() => continue,
                 _ => break,
@@ -3207,7 +3344,7 @@ pub fn disable_subnet_route_forwarding_v6(route: &SubnetRoute) -> Result<(), Str
 
     for _ in 0..16 {
         let out = Command::new("ip6tables")
-            .args(["-t", "nat", "-D", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+            .args(["-w", "5", "-t", "nat", "-D", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
             .output();
         match out {
             Ok(o) if o.status.success() => continue,
@@ -3622,8 +3759,12 @@ pub fn auto_apply_missing_workload_routes(state: &RouterState, self_node_id: &st
     let local_subnets: std::collections::HashSet<String> =
         crate::networking::collect_workload_subnets().into_iter().collect();
 
-    // Build the (subnet, gateway) target set from gossip.
+    // Build the (subnet, gateway) target set from gossip, plus a per-gateway
+    // set of all valid CIDRs each polled peer currently advertises (used below
+    // to purge unedited auto-wolfnet-* routes once a peer retires a subnet).
     let mut wanted: Vec<(String, String, String)> = Vec::new(); // (cidr, gateway, peer_name)
+    let mut advertised_by_gateway: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     for node in &nodes {
         // Tombstone gate — skip operator-removed peers entirely.
         if tombstoned.contains(&node.hostname) {
@@ -3638,6 +3779,13 @@ pub fn auto_apply_missing_workload_routes(state: &RouterState, self_node_id: &st
             Some(g) => g.clone(),
             None => continue,
         };
+        // Only record a peer's snapshot once it has completed at least one
+        // status poll (so an unpolled newly-added peer doesn't look like it
+        // retired all of its subnets).
+        let peer_polled = node.self_id.is_some() || !node.workload_subnets.is_empty();
+        if peer_polled {
+            advertised_by_gateway.entry(gw.clone()).or_default();
+        }
         for sub in &node.workload_subnets {
             // Family-aware validity + the IPv6 opt-in gate. A v6 subnet is
             // only considered when the feature is active on this node;
@@ -3647,6 +3795,14 @@ pub fn auto_apply_missing_workload_routes(state: &RouterState, self_node_id: &st
                 if parse_cidr_v6(sub).is_none() { continue; }
             } else if parse_cidr(sub).is_none() {
                 continue;
+            }
+            // Record BEFORE the local_subnets skip so an auto-disabled route
+            // for a colliding CIDR stays visible/auditable while the peer still
+            // owns it, and is purged once the peer actually retires it.
+            if peer_polled
+                && let Some(set) = advertised_by_gateway.get_mut(&gw)
+            {
+                set.insert(sub.clone());
             }
             // Skip subnets that this node also owns locally — see
             // local_subnets comment above.
@@ -3674,18 +3830,83 @@ pub fn auto_apply_missing_workload_routes(state: &RouterState, self_node_id: &st
             wanted.push((sub.clone(), gw.clone(), node.hostname.clone()));
         }
     }
-    if wanted.is_empty() { return; }
 
     // Refresh the gateway on auto-created routes the operator hasn't claimed,
-    // BEFORE deciding what's missing — a peer whose WolfNet IP changed needs
-    // its existing route corrected, not a second one planted next to it.
-    //
-    // This used to happen by accident: coverage was keyed on (cidr, gateway),
-    // so a route whose gateway no longer matched gossip looked absent and a
-    // duplicate got added. That "healed" an IP change and broke editing — see
-    // `SubnetRoute::operator_edited`. Correcting in place does the healing
-    // without ever creating the same-CIDR pair the API forbids.
-    let refreshed = refresh_managed_route_gateways(state, &wanted);
+    // BEFORE purging retired routes or deciding what's missing — a peer whose
+    // WolfNet IP changed needs its existing route corrected in place first.
+    let refreshed = if wanted.is_empty() {
+        0
+    } else {
+        refresh_managed_route_gateways(state, &wanted)
+    };
+
+    // Purge retired gossip auto-routes and self-heal any foreign/self-gateway
+    // `auto-wolfnet-*` entries leaked by pre-v25.51.4 replication.
+    let local_wn_ip = local_wolfnet_ipv4();
+    let purged_routes: Vec<SubnetRoute> = {
+        let mut cfg = state.config.write().unwrap();
+        let stale_ids = select_stale_auto_route_ids(
+            &cfg.subnet_routes,
+            self_node_id,
+            local_wn_ip.as_deref(),
+            &advertised_by_gateway,
+        );
+        if stale_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(cfg.subnet_routes.len());
+            for r in cfg.subnet_routes.drain(..) {
+                if stale_ids.contains(&r.id) {
+                    removed.push(r);
+                } else {
+                    kept.push(r);
+                }
+            }
+            cfg.subnet_routes = kept;
+            removed
+        }
+    };
+    let purged = if purged_routes.is_empty() {
+        0
+    } else {
+        let cfg_snapshot = state.config.read().unwrap().clone();
+        if let Err(e) = cfg_snapshot.save() {
+            tracing::warn!(
+                "WolfRouter auto-apply: purged {} stale auto route(s) but save failed: {} \
+                 (rolling back; next tick will retry)",
+                purged_routes.len(), e,
+            );
+            let mut cfg = state.config.write().unwrap();
+            cfg.subnet_routes.extend(purged_routes);
+            return;
+        }
+        let count = purged_routes.len();
+        for r in &purged_routes {
+            clear_subnet_route_warn(&r.subnet_cidr);
+            if r.enabled
+                && let Err(e) = remove_subnet_route(r)
+            {
+                tracing::warn!(
+                    "WolfRouter auto-apply: failed to remove kernel route for purged auto route {} via {} (id={}): {}",
+                    r.subnet_cidr, r.gateway, r.id, e,
+                );
+            }
+            tracing::info!(
+                "WolfRouter auto-apply: purged retired/stale auto subnet route {} via {} (id={})",
+                r.subnet_cidr, r.gateway, r.id,
+            );
+        }
+        count
+    };
+
+    if wanted.is_empty() {
+        if refreshed > 0 || purged > 0 {
+            let cfg_snapshot = state.config.read().unwrap().clone();
+            sync_subnet_routes_to_wolfnet(&cfg_snapshot.subnet_routes);
+        }
+        return;
+    }
 
     // Filter out any subnet already covered by an existing route — including
     // DISABLED ones, and regardless of its gateway. Treating a disabled route
@@ -3705,7 +3926,7 @@ pub fn auto_apply_missing_workload_routes(state: &RouterState, self_node_id: &st
         .filter(|(cidr, _gw, _)| !route_set_covers_cidr(cidr, &existing))
         .collect();
     if to_add.is_empty() {
-        if refreshed > 0 {
+        if refreshed > 0 || purged > 0 {
             let cfg_snapshot = state.config.read().unwrap().clone();
             sync_subnet_routes_to_wolfnet(&cfg_snapshot.subnet_routes);
         }
@@ -4163,7 +4384,7 @@ fn merge_local_owner_entries(
 /// wolfnet isn't up. Same `ip -4 addr show` parse as
 /// `node_is_route_gateway` — uncached for the same reason (wolfnet can
 /// re-address at runtime, and callers run on the 60s reconcile tick).
-fn local_wolfnet_ipv4() -> Option<String> {
+pub(crate) fn local_wolfnet_ipv4() -> Option<String> {
     use std::process::Command;
     let wn_iface = crate::networking::detect_wolfnet_iface()
         .unwrap_or_else(|| "wolfnet0".to_string());
@@ -4297,7 +4518,7 @@ pub fn disable_subnet_route_forwarding(route: &SubnetRoute) -> Result<(), String
         for _ in 0..16 {
             let mut args: Vec<&str> = vec!["-D", "FORWARD"];
             args.extend_from_slice(rule);
-            let out = Command::new("iptables").args(&args).output();
+            let out = Command::new("iptables").arg("-w").arg("5").args(&args).output();
             match out {
                 Ok(o) if o.status.success() => continue, // try again — may be a duplicate
                 _ => break,
@@ -4307,7 +4528,7 @@ pub fn disable_subnet_route_forwarding(route: &SubnetRoute) -> Result<(), String
 
     for _ in 0..16 {
         let out = Command::new("iptables")
-            .args(["-t", "nat", "-D", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
+            .args(["-w", "5", "-t", "nat", "-D", "POSTROUTING", "-d", &route.subnet_cidr, "-j", "MASQUERADE"])
             .output();
         match out {
             Ok(o) if o.status.success() => continue,
@@ -5002,5 +5223,153 @@ mod ipv6_subnet_route_tests {
         let cfg: RouterConfig = serde_json::from_str(json).expect("legacy config must still parse");
         assert!(!cfg.ipv6_subnet_routing);
         assert_eq!(cfg.subnet_routes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod router_replication_and_auto_route_tests {
+    use super::*;
+
+    fn mk_route(id: &str, cidr: &str, gw: &str, node_id: Option<&str>, enabled: bool, operator_edited: bool) -> SubnetRoute {
+        SubnetRoute {
+            id: id.to_string(),
+            subnet_cidr: cidr.to_string(),
+            gateway: gw.to_string(),
+            node_id: node_id.map(str::to_string),
+            enabled,
+            description: format!("desc {}", id),
+            operator_edited,
+        }
+    }
+
+    #[test]
+    fn prepare_config_for_replication_strips_all_auto_wolfnet_routes_and_keeps_operator_routes() {
+        let mut cfg = RouterConfig::default();
+        cfg.subnet_routes = vec![
+            mk_route("auto-wolfnet-p710-192_168_16_0_20-1", "192.168.16.0/20", "10.10.10.10", Some("elitedesk"), true, false),
+            mk_route("auto-wolfnet-p710-172_25_0_0_16-2", "172.25.0.0/16", "10.10.10.10", Some("elitedesk"), true, true),
+            mk_route("subnet-route-manual-1", "10.50.0.0/24", "10.10.10.10", None, true, true),
+        ];
+        let rep = prepare_config_for_replication(&cfg);
+        assert_eq!(rep.subnet_routes.len(), 1);
+        assert_eq!(rep.subnet_routes[0].id, "subnet-route-manual-1");
+    }
+
+    #[test]
+    fn merge_received_config_preserves_local_auto_routes_and_local_zones_while_dropping_incoming_auto_routes() {
+        // Exact Issue #23 scenario: elitedesk pushes its config containing
+        // auto-wolfnet-p710-* routes (gw 10.10.10.10 = p710 itself) and only
+        // elitedesk's zone assignments. p710 must keep its own auto routes and
+        // its own zone assignments while accepting shared rules/operator routes
+        // and elitedesk's zones.
+        let mut p710 = RouterConfig::default();
+        p710.zones.set("ws-b94d8d9a", "eth0", Zone::Wan);
+        p710.zones.set("ws-c7433f3d", "wolfnet0", Zone::Wolfnet);
+        p710.subnet_routes = vec![
+            mk_route("auto-wolfnet-elitedesk-172_30_0_0_24-1", "172.30.0.0/24", "10.10.10.9", Some("ws-b94d8d9a"), true, false),
+        ];
+
+        let mut elitedesk_push = RouterConfig::default();
+        elitedesk_push.zones.set("ws-7e578ca4", "eth0", Zone::Wan);
+        elitedesk_push.zones.set("ws-c34837d2", "wolfnet0", Zone::Wolfnet);
+        elitedesk_push.subnet_routes = vec![
+            mk_route("auto-wolfnet-p710-192_168_16_0_20-1", "192.168.16.0/20", "10.10.10.10", Some("ws-7e578ca4"), true, false),
+            mk_route("subnet-route-shared-1", "10.99.0.0/16", "10.10.10.9", None, true, true),
+        ];
+
+        let merged = merge_received_config(&p710, elitedesk_push, "ws-b94d8d9a", Some("10.10.10.10"));
+        assert_eq!(merged.subnet_routes.len(), 2);
+        assert!(merged.subnet_routes.iter().any(|r| r.id == "subnet-route-shared-1"));
+        assert!(merged.subnet_routes.iter().any(|r| r.id == "auto-wolfnet-elitedesk-172_30_0_0_24-1" && r.enabled && r.gateway == "10.10.10.9"));
+        assert!(!merged.subnet_routes.iter().any(|r| r.id.starts_with("auto-wolfnet-p710-")));
+
+        assert_eq!(merged.zones.get("ws-b94d8d9a", "eth0"), Some(&Zone::Wan));
+        assert_eq!(merged.zones.get("ws-c7433f3d", "wolfnet0"), Some(&Zone::Wolfnet));
+        assert_eq!(merged.zones.get("ws-7e578ca4", "eth0"), Some(&Zone::Wan));
+        assert_eq!(merged.zones.get("ws-c34837d2", "wolfnet0"), Some(&Zone::Wolfnet));
+    }
+
+    #[test]
+    fn merge_received_config_propagates_explicit_zone_edits_and_drops_leaked_self_loop_auto_routes() {
+        let mut cur = RouterConfig::default();
+        cur.zones.set("ws-self", "eth0", Zone::Wan);
+        // Simulate a leaked foreign auto route and a self-gateway auto route.
+        cur.subnet_routes = vec![
+            mk_route("auto-wolfnet-foreign-1", "172.20.0.0/16", "10.10.10.9", Some("ws-other"), true, false),
+            mk_route("auto-wolfnet-self-loop-1", "192.168.16.0/20", "10.10.10.10", Some("ws-self"), true, false),
+            mk_route("auto-wolfnet-valid-1", "172.30.0.0/24", "10.10.10.9", Some("ws-self"), true, false),
+        ];
+
+        // Peer explicitly cleared all interfaces on ws-self (outer key stays present with empty map).
+        let mut incoming = RouterConfig::default();
+        incoming.zones.assignments.insert("ws-self".to_string(), HashMap::new());
+
+        let merged = merge_received_config(&cur, incoming, "ws-self", Some("10.10.10.10"));
+        assert_eq!(merged.zones.get("ws-self", "eth0"), None);
+        assert!(merged.zones.assignments.contains_key("ws-self"));
+        assert_eq!(merged.subnet_routes.len(), 1);
+        assert_eq!(merged.subnet_routes[0].id, "auto-wolfnet-valid-1");
+    }
+
+    #[test]
+    fn merge_received_config_disables_local_auto_route_when_shadowed_by_incoming_operator_route() {
+        let mut cur = RouterConfig::default();
+        cur.subnet_routes = vec![
+            mk_route("auto-wolfnet-peer-1", "172.30.0.0/24", "10.10.10.9", Some("ws-self"), true, false),
+        ];
+        let mut incoming = RouterConfig::default();
+        incoming.subnet_routes = vec![
+            mk_route("subnet-route-op-1", "172.30.0.0/24", "10.10.10.50", Some("ws-self"), true, true),
+        ];
+
+        let merged = merge_received_config(&cur, incoming, "ws-self", Some("10.10.10.10"));
+        let auto = merged.subnet_routes.iter().find(|r| r.id == "auto-wolfnet-peer-1").unwrap();
+        assert!(!auto.enabled);
+        assert!(auto.description.contains("auto-disabled"));
+        let op = merged.subnet_routes.iter().find(|r| r.id == "subnet-route-op-1").unwrap();
+        assert!(op.enabled);
+    }
+
+    #[test]
+    fn select_stale_auto_route_ids_purges_retired_and_leaked_routes_safely() {
+        use std::collections::{HashMap, HashSet};
+
+        let routes = vec![
+            // Still advertised by 10.10.10.9 -> keep.
+            mk_route("auto-wolfnet-keep", "172.30.0.0/24", "10.10.10.9", Some("ws-self"), true, false),
+            // Retired from 10.10.10.9 -> purge.
+            mk_route("auto-wolfnet-retired", "192.168.16.0/20", "10.10.10.9", Some("ws-self"), true, false),
+            // Peer 10.10.10.12 polled with EMPTY set (last subnet removed) -> purge.
+            mk_route("auto-wolfnet-last-gone", "172.31.0.0/24", "10.10.10.12", Some("ws-self"), true, false),
+            // Peer 10.10.10.13 has NOT been polled (absent from map) -> keep.
+            mk_route("auto-wolfnet-unpolled", "172.32.0.0/24", "10.10.10.13", Some("ws-self"), true, false),
+            // Operator-edited auto route -> keep even if absent from gossip.
+            mk_route("auto-wolfnet-op-edited", "192.168.64.0/20", "10.10.10.9", Some("ws-self"), false, true),
+            // Foreign node_id leaked before upgrade -> purge even if operator_edited.
+            mk_route("auto-wolfnet-foreign", "172.25.0.0/16", "10.10.10.9", Some("ws-other"), true, true),
+            // Gateway equals self WolfNet IP -> purge.
+            mk_route("auto-wolfnet-self-gw", "172.26.0.0/16", "10.10.10.10", Some("ws-self"), true, false),
+            // Default bridge CIDR -> purge.
+            mk_route("auto-wolfnet-docker0", "172.17.0.0/16", "10.10.10.9", Some("ws-self"), true, false),
+            // Non-auto operator route -> never purge.
+            mk_route("subnet-route-manual", "192.168.99.0/24", "10.10.10.9", Some("ws-self"), true, true),
+        ];
+
+        let mut advertised: HashMap<String, HashSet<String>> = HashMap::new();
+        advertised.insert("10.10.10.9".to_string(), HashSet::from(["172.30.0.0/24".to_string()]));
+        advertised.insert("10.10.10.12".to_string(), HashSet::new());
+
+        let stale = select_stale_auto_route_ids(&routes, "ws-self", Some("10.10.10.10"), &advertised);
+        let expected: HashSet<String> = [
+            "auto-wolfnet-retired",
+            "auto-wolfnet-last-gone",
+            "auto-wolfnet-foreign",
+            "auto-wolfnet-self-gw",
+            "auto-wolfnet-docker0",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(stale, expected);
     }
 }

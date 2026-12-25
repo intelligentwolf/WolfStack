@@ -108,13 +108,38 @@ fn scope_label(node_id: &Option<String>) -> String {
 ///
 /// "Settings should replicate across the cluster when they are changed
 /// so nothing breaks" — this is that.
+/// True unless the query string explicitly disables cluster replication
+/// via `replicate=false` (or `0` / `no`) for node-local maintenance.
+pub(crate) fn query_allows_replication(query_str: &str) -> bool {
+    for pair in query_str.split('&') {
+        if pair.is_empty() { continue; }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "replicate" {
+            return !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no");
+        }
+    }
+    true
+}
+
+/// Wrapper around `replicate_config_to_cluster` that honours `?replicate=false`
+/// (or `0` / `no`) on router write endpoints so operators can perform node-local
+/// maintenance without pushing changes across peers.
+pub(crate) fn replicate_config_to_cluster_for_req(req: &HttpRequest, state: S) {
+    if !query_allows_replication(req.query_string()) {
+        tracing::info!("router config replication suppressed via ?replicate=false");
+        return;
+    }
+    replicate_config_to_cluster(state);
+}
+
 pub(crate) fn replicate_config_to_cluster(state: S) {
     // The clone of the config and nodes happens INSIDE the spawned task,
     // by which time the caller has returned and any write lock from the
     // handler has been dropped. Calling this with the lock still held
     // would deadlock — so the indirection is intentional.
     tokio::spawn(async move {
-        let cfg = state.router.config.read().unwrap().clone();
+        let raw_cfg = state.router.config.read().unwrap().clone();
+        let cfg = super::prepare_config_for_replication(&raw_cfg);
         let nodes = state.cluster.get_all_nodes();
         let secret = state.cluster_secret.clone();
         let self_id = crate::agent::self_node_id();
@@ -323,42 +348,50 @@ fn urlencoding_minimal(s: &str) -> String {
     out
 }
 
-/// Receive a RouterConfig from another cluster node. Persists it,
-/// re-applies firewall, restarts dnsmasq for any LANs hosted here.
-/// Called by the master/originator after a local edit.
+static CONFIG_RECEIVE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Receive a RouterConfig from another cluster node. Merges cluster-shared
+/// config while preserving this node's own local gossip `auto-wolfnet-*`
+/// routes and per-node `zones.assignments`, persists it, re-applies
+/// firewall, restarts dnsmasq for any LANs hosted here, and reconciles
+/// subnet routes. Called by the master/originator after a local edit.
 pub async fn config_receive(
     req: HttpRequest,
     state: S,
     body: web::Json<RouterConfig>,
 ) -> HttpResponse {
     auth_or_return!(req, state);
-    let new_cfg = body.into_inner();
+    let _receive_guard = CONFIG_RECEIVE_LOCK.lock().await;
+    let incoming_cfg = body.into_inner();
     let self_id = crate::agent::self_node_id();
-    // Capture the set of proxy IDs we had BEFORE overwriting so we can
-    // clean up rules for entries that were deleted on the originating
-    // node. Without this, a delete-on-node-1 would leave stale iptables
-    // /nftables rules on every other peer until a manual restart.
-    //
-    // Same problem applies to subnet routes — we capture the old set and
-    // diff it against the incoming one below.
-    let (removed_proxy_ids, old_routes) = {
-        let cur = state.router.config.read().unwrap();
+    let self_wn_ip = super::local_wolfnet_ipv4();
+    // Capture the set of proxy IDs and subnet routes we had BEFORE merging
+    // so we can clean up rules for entries that were deleted on the
+    // originating node. Merging preserves this node's own local
+    // `auto-wolfnet-*` gossip routes and per-node `zones.assignments`, while
+    // dropping any incoming `auto-wolfnet-*` routes from older peers.
+    let (new_cfg, removed_proxy_ids, old_routes) = {
+        let mut cur = state.router.config.write().unwrap();
+        let merged = super::merge_received_config(
+            &cur,
+            incoming_cfg,
+            &self_id,
+            self_wn_ip.as_deref(),
+        );
         let new_ids: std::collections::HashSet<&str> =
-            new_cfg.proxies.iter().map(|p| p.id.as_str()).collect();
+            merged.proxies.iter().map(|p| p.id.as_str()).collect();
         let removed = cur.proxies.iter()
             .filter(|p| !new_ids.contains(p.id.as_str()))
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
         let old_routes: Vec<crate::networking::router::SubnetRoute> = cur.subnet_routes.clone();
-        (removed, old_routes)
-    };
-    {
-        let mut cur = state.router.config.write().unwrap();
-        *cur = new_cfg.clone();
+        *cur = merged.clone();
         if let Err(e) = cur.save() {
             return HttpResponse::InternalServerError().body(format!("save: {}", e));
         }
-    }
+        (merged, removed, old_routes)
+    };
     // Apply firewall locally if auto_apply is on.
     if new_cfg.auto_apply {
         let ruleset = firewall::build_ruleset(&new_cfg, &self_id);
@@ -753,6 +786,9 @@ fn self_node_name() -> String {
 pub struct TopologyQuery {
     #[serde(default)]
     pub cluster: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub replicate: Option<bool>,
 }
 
 pub async fn get_topology(
@@ -1978,7 +2014,7 @@ pub async fn assign_zone(req: HttpRequest, state: S, body: web::Json<ZoneAssignR
     if let Some(ruleset) = ruleset_opt {
         let _ = firewall::apply(&ruleset, false);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(&zones_snapshot)
 }
 
@@ -2036,7 +2072,7 @@ pub async fn create_segment(req: HttpRequest, state: S, body: web::Json<LanSegme
         && let Err(e) = dhcp::start(&segment) {
             return HttpResponse::InternalServerError().body(format!("dnsmasq start failed: {}", e));
         }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(&segment)
 }
 
@@ -2075,7 +2111,7 @@ pub async fn update_segment(
     if updated.node_id == crate::agent::self_node_id() {
         let _ = dhcp::start(&updated);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(&updated)
 }
 
@@ -2095,7 +2131,7 @@ pub async fn delete_segment(req: HttpRequest, state: S, path: web::Path<String>,
         && seg.node_id == crate::agent::self_node_id() {
             let _ = dhcp::purge(&seg);
         }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().body("deleted")
 }
 
@@ -2178,7 +2214,7 @@ pub async fn set_query_log(
         }
     }
 
-    replicate_config_to_cluster(state.clone());
+    replicate_config_to_cluster_for_req(&req, state.clone());
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
         "enabled": enable,
@@ -2305,7 +2341,7 @@ pub async fn create_rule(req: HttpRequest, state: S, body: web::Json<FirewallRul
         && let Err(e) = firewall::apply(&ruleset, false) {
             return HttpResponse::InternalServerError().body(format!("firewall apply failed: {}", e));
         }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(&rule)
 }
 
@@ -2341,7 +2377,7 @@ pub async fn update_rule(
     if let Some(ruleset) = ruleset_opt {
         let _ = firewall::apply(&ruleset, false);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(&updated)
 }
 
@@ -2362,7 +2398,7 @@ pub async fn delete_rule(req: HttpRequest, state: S, path: web::Path<String>, qu
     if let Some(ruleset) = ruleset_opt {
         let _ = firewall::apply(&ruleset, false);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().body("deleted")
 }
 
@@ -2393,7 +2429,7 @@ pub async fn reorder_rules(req: HttpRequest, state: S, body: web::Json<ReorderRe
     if let Some(ruleset) = ruleset_opt {
         let _ = firewall::apply(&ruleset, false);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().body("reordered")
 }
 
@@ -3261,7 +3297,7 @@ pub async fn create_wan(req: HttpRequest, state: S, body: web::Json<wan::WanConn
             Ok(Ok(())) => {}
         }
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     // Mask password before returning — never echo plaintext back to UI.
     let mut response = conn.clone();
     if let wan::WanMode::Pppoe(ref mut p) = response.mode
@@ -3317,7 +3353,7 @@ pub async fn update_wan(
             Ok(Ok(())) => {}
         }
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     // Mask password before returning — never echo plaintext back to UI.
     let mut response = updated.clone();
     if let wan::WanMode::Pppoe(ref mut p) = response.mode
@@ -3342,7 +3378,7 @@ pub async fn delete_wan(req: HttpRequest, state: S, path: web::Path<String>, que
         && matches!(c.mode, wan::WanMode::Pppoe(_)) {
             let _ = wan::pppoe_purge(&c);
         }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().body("deleted")
 }
 
@@ -4127,7 +4163,7 @@ pub async fn import_config(
         }
     }
 
-    replicate_config_to_cluster(state.clone());
+    replicate_config_to_cluster_for_req(&req, state.clone());
 
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
@@ -4285,7 +4321,7 @@ pub async fn create_proxy(req: HttpRequest, state: S, body: web::Json<proxy::Pro
     if applies_here {
         warnings = proxy::apply_for_node(&proxies, &crate::agent::self_node_id());
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "entry": entry,
         "warnings": warnings,
@@ -4332,7 +4368,7 @@ pub async fn update_proxy(
     if applies_here {
         warnings = proxy::apply_for_node(&proxies, &crate::agent::self_node_id());
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "entry": updated,
         "warnings": warnings,
@@ -4357,7 +4393,7 @@ pub async fn delete_proxy(req: HttpRequest, state: S, path: web::Path<String>, q
     // intent clear.
     proxy::remove_one(&id);
     let warnings = proxy::apply_for_node(&proxies, &crate::agent::self_node_id());
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "deleted": id,
         "warnings": warnings,
@@ -4574,7 +4610,7 @@ pub async fn create_http_proxy(
     let cfg_snapshot = state.router.config.read().unwrap().http_proxies.clone();
     let self_id = crate::agent::self_node_id();
     let warnings = crate::networking::router::http_proxy::apply_for_node(&cfg_snapshot, &self_id);
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "ok": true, "proxy": proxy, "apply_warnings": warnings,
     }))
@@ -4715,7 +4751,7 @@ pub async fn issue_proxy_certificate(
     let cfg_snapshot = state.router.config.read().unwrap().http_proxies.clone();
     let self_id = crate::agent::self_node_id();
     let warnings = crate::networking::router::http_proxy::apply_for_node(&cfg_snapshot, &self_id);
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
 
     tracing::info!("cert '{}' issued + wired into proxy '{}' ({} apply warning(s))", cert_name, id, warnings.len());
     HttpResponse::Ok().json(serde_json::json!({
@@ -4822,7 +4858,7 @@ pub async fn update_http_proxy(
     let self_id = crate::agent::self_node_id();
     let mut warnings = crate::networking::router::http_proxy::apply_for_node(&cfg_snapshot, &self_id);
     warnings.extend(edge_warnings);
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "ok": true, "proxy": new_proxy, "apply_warnings": warnings,
     }))
@@ -4903,7 +4939,7 @@ pub async fn delete_http_proxy(
     let self_id = crate::agent::self_node_id();
     let mut warnings = crate::networking::router::http_proxy::apply_for_node(&cfg_snapshot, &self_id);
     warnings.extend(edge_warnings);
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "ok": true, "removed": id, "apply_warnings": warnings,
     }))
@@ -5014,7 +5050,7 @@ pub async fn set_ipv6_subnet_setting(
         let snapshot = state.router.config.read().unwrap().subnet_routes.clone();
         super::sync_subnet_routes_to_wolfnet(&snapshot);
     }
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
 
     let mut resp = serde_json::json!({
         "ok": true,
@@ -5154,8 +5190,9 @@ pub async fn create_subnet_route(req: HttpRequest, state: S, body: web::Json<Sub
     }
 
     // Replication tells peer nodes to re-read config. config_receive on each
-    // peer now diffs old vs new subnet_routes and applies any that target it.
-    replicate_config_to_cluster(state);
+    // peer merges operator routes while keeping its own local auto-wolfnet-*
+    // routes and zone assignments.
+    replicate_config_to_cluster_for_req(&req, state);
 
     let mut resp = serde_json::json!({ "ok": true, "route": route });
     if let Some(w) = apply_warning {
@@ -5341,7 +5378,11 @@ pub async fn update_subnet_route(
         let cfg = state.router.config.read().unwrap();
         super::sync_subnet_routes_to_wolfnet(&cfg.subnet_routes);
     }
-    replicate_config_to_cluster(state);
+    // Node-local `auto-wolfnet-*` routes are never replicated across peers, so
+    // editing one shouldn't trigger redundant cluster-wide reloads.
+    if !updated.is_auto_wolfnet_route() {
+        replicate_config_to_cluster_for_req(&req, state);
+    }
     let mut resp = serde_json::json!({ "ok": true, "route": updated });
     if let Some(w) = apply_warning {
         resp["apply_warning"] = serde_json::Value::String(w);
@@ -5384,6 +5425,7 @@ pub async fn delete_subnet_route(req: HttpRequest, state: S, path: web::Path<Str
     // the just-installed kernel entry. Doing it synchronously matches
     // create/update and keeps the API response well-ordered with the
     // kernel mutation.
+    let deleted_is_auto = deleted_route.as_ref().is_some_and(|r| r.is_auto_wolfnet_route());
     if let Some(route) = deleted_route {
         let self_id = crate::agent::self_node_id();
         // H2 fix: use the SAME predicate the apply path uses
@@ -5403,7 +5445,11 @@ pub async fn delete_subnet_route(req: HttpRequest, state: S, path: web::Path<Str
         let cfg = state.router.config.read().unwrap();
         super::sync_subnet_routes_to_wolfnet(&cfg.subnet_routes);
     }
-    replicate_config_to_cluster(state);
+    // Node-local `auto-wolfnet-*` routes are never replicated across peers, so
+    // deleting them shouldn't push config or trigger cluster-wide reloads.
+    if !deleted_is_auto {
+        replicate_config_to_cluster_for_req(&req, state);
+    }
     HttpResponse::Ok().json(serde_json::json!({
         "ok": true,
         "deleted": id
@@ -6193,7 +6239,7 @@ pub async fn set_lan_interface(
     super::health::breaker_reset(&updated_lan.id);
     let lan2 = updated_lan.clone();
     let result = tokio::task::spawn_blocking(move || dhcp::start(&lan2)).await;
-    replicate_config_to_cluster(state.clone());
+    replicate_config_to_cluster_for_req(&req, state.clone());
     match result {
         Ok(Ok(resolution)) => HttpResponse::Ok().json(serde_json::json!({
             "success": true,
@@ -6445,7 +6491,7 @@ pub async fn fix_tick_pppoe_default_route(
         }
     };
     let res = tokio::task::spawn_blocking(move || wan::apply(&updated)).await;
-    replicate_config_to_cluster(state.clone());
+    replicate_config_to_cluster_for_req(&req, state.clone());
     match res {
         Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({
             "success": true,
@@ -6988,7 +7034,7 @@ pub async fn exposure_add(req: HttpRequest, state: S, body: web::Json<ExposureAd
         rcfg.http_proxies.clone()
     };
     let warnings = crate::networking::router::http_proxy::apply_for_node(&proxies, &crate::agent::self_node_id());
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({
         "url": crate::exposure::public_url(&cfg, &proxy),
         "upstream": upstream,
@@ -7022,7 +7068,7 @@ pub async fn exposure_remove(req: HttpRequest, state: S, body: web::Json<Exposur
     // still tears the route down.
     let warnings = crate::networking::router::http_proxy::apply_for_node(&proxies, &crate::agent::self_node_id());
     crate::exposure::cleanup_local_conf(&id);
-    replicate_config_to_cluster(state);
+    replicate_config_to_cluster_for_req(&req, state);
     HttpResponse::Ok().json(serde_json::json!({ "removed": id, "warnings": warnings }))
 }
 
@@ -7627,7 +7673,7 @@ async fn set_lan_dns_port(
                 "ok": false, "error": format!("restart dnsmasq: {}", e),
             }));
         }
-    replicate_config_to_cluster(state.clone());
+    replicate_config_to_cluster_for_req(&req, state.clone());
     let msg = if body.new_port == 53 {
         format!("LAN '{}' dnsmasq DNS is back on port 53. Clients will resolve via WolfRouter directly again.", updated_lan.name)
     } else {
@@ -7698,5 +7744,23 @@ mod ipv4_validation_tests {
         // higher-level concern dnsmasq itself catches.
         assert!(validate_ipv4_in_cidr("x", "192.168.1.0", "192.168.1.0/24").is_ok());
         assert!(validate_ipv4_in_cidr("x", "192.168.1.255", "192.168.1.0/24").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod replication_query_tests {
+    use super::*;
+
+    #[test]
+    fn query_allows_replication_honours_false_zero_no_and_defaults_true() {
+        assert!(query_allows_replication(""));
+        assert!(query_allows_replication("cluster=prod"));
+        assert!(query_allows_replication("replicate=true"));
+        assert!(query_allows_replication("cluster=prod&replicate=1"));
+        assert!(query_allows_replication("replicate=yes"));
+        assert!(!query_allows_replication("replicate=false"));
+        assert!(!query_allows_replication("cluster=prod&replicate=FALSE"));
+        assert!(!query_allows_replication("replicate=0"));
+        assert!(!query_allows_replication("cluster=prod&replicate=no&foo=bar"));
     }
 }
