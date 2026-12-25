@@ -8,6 +8,7 @@ _Regenerated from git history by `scripts/gen-changelog.sh`. Do not
 edit this file by hand — your changes will be overwritten on the next
 release._
 
+- **v25.51.5: enforce cross-tenant domain ownership in wolfhost portal, and block cluster-secret leak via url userinfo in remote-list and migrations** _(2026-12-25 — [`c22fd671`](https://github.com/intelligentwolf/WolfStack/commit/c22fd671fd19f142b0c80933c4ae70df2308eba3))_
 - **v25.51.4: keep gossip subnet routes node-local, preserve peer zones on router replication, and purge retired workload routes** _(2026-12-25 — [`37422829`](https://github.com/intelligentwolf/WolfStack/commit/37422829fbaa06e8a4bd69ce1e99669165ac0997))_
 - **v25.51.3: keep pre-upgrade lxc-attach memfd processes verified across package upgrades, and rotate bruteforce log watchers** _(2026-12-21 — [`567301be`](https://github.com/intelligentwolf/WolfStack/commit/567301be556eeb1e8e340cd3ae1232893f176d00))_
 - **v25.51.2: verify RUBYOPT Bundler setup against rubygems.org to stop false-positive injection alerts** _(2026-12-19 — [`5db95fd3`](https://github.com/intelligentwolf/WolfStack/commit/5db95fd368dd0ce739eead11159c3f16ff784a3e))_
