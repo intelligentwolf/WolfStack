@@ -47,8 +47,8 @@ jobs:
           python3 scripts/check-software-library.py --markdown-report /tmp/software-library-report.md
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
 
-      - name: Update tracking issue on scheduled or manual runs
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - name: Update tracking issue on scheduled, manual, or master runs
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECK_EXIT: ${{ steps.check.outputs.exit_code }}

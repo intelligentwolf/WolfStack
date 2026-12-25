@@ -477,7 +477,7 @@ pub fn apply(ruleset: &str, test_only: bool) -> Result<String, String> {
     // rules survive every apply. (-F on a not-yet-created chain errors
     // harmlessly on first run; the restore then creates them.)
     for chain in FILTER_CHAINS.iter().copied().chain([crate::threat_intel::CHAIN_NAME]) {
-        let _ = Command::new("iptables").args(["-F", chain]).output();
+        let _ = Command::new("iptables").args(["-w", "5", "-F", chain]).output();
     }
 
     // Swap.
@@ -511,7 +511,7 @@ fn ensure_builtin_jumps_v4() {
         // is exactly one → leave it untouched (no churn, no apply-time window).
         // Anything else (0, or N>1 legacy duplicates) → drain all and insert one.
         let jump_line = format!("-A {} -j {}", builtin, ours);
-        let count = Command::new("iptables").args(["-S", builtin]).output().ok()
+        let count = Command::new("iptables").args(["-w", "5", "-S", builtin]).output().ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout)
                 .lines().filter(|l| l.trim() == jump_line).count())
@@ -519,13 +519,13 @@ fn ensure_builtin_jumps_v4() {
         if count == 1 { continue; }
 
         let mut guard = 0;
-        while Command::new("iptables").args(["-D", builtin, "-j", ours]).output()
+        while Command::new("iptables").args(["-w", "5", "-D", builtin, "-j", ours]).output()
             .map(|o| o.status.success()).unwrap_or(false)
         {
             guard += 1;
             if guard > 100_000 { break; }
         }
-        let _ = Command::new("iptables").args(["-I", builtin, "1", "-j", ours]).output();
+        let _ = Command::new("iptables").args(["-w", "5", "-I", builtin, "1", "-j", ours]).output();
     }
 }
 
@@ -556,7 +556,7 @@ fn apply_v6_companion() {
     // yet; missing binary surfaces in step 2). The threat-intel chain is
     // flushed too so a disable empties it even on legacy ip6tables.
     for chain in FILTER_CHAINS.iter().copied().chain([crate::threat_intel::CHAIN_NAME]) {
-        let _ = Command::new("ip6tables").args(["-F", chain]).output();
+        let _ = Command::new("ip6tables").args(["-w", "5", "-F", chain]).output();
     }
 
     // Step 2 — restore our chains.
@@ -571,13 +571,13 @@ fn apply_v6_companion() {
             ("OUTPUT", "WOLFROUTER_OUT"),
         ] {
             let present = Command::new("ip6tables")
-                .args(["-C", builtin, "-j", ours])
+                .args(["-w", "5", "-C", builtin, "-j", ours])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if !present {
                 let ins = Command::new("ip6tables")
-                    .args(["-I", builtin, "1", "-j", ours])
+                    .args(["-w", "5", "-I", builtin, "1", "-j", ours])
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
