@@ -149,22 +149,38 @@ async fn drain_response(resp: reqwest::Response) {
 }
 
 /// Build ordered URLs to try for inter-node communication.
-/// Check if an address is blocked for SSRF prevention (loopback, link-local, localhost)
+/// Check if an address is blocked for SSRF prevention (loopback, unspecified,
+/// link-local, localhost, and IPv4-mapped IPv6 equivalents).
 fn is_ssrf_blocked_address(addr: &str) -> bool {
     use std::net::IpAddr;
     // URL hosts carry IPv6 literals in brackets — strip them so the
     // parse below sees the bare address ("[::1]" must not slip past).
     let bare = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(addr);
-    // Only block if it parses as a bare IP — hostnames are legitimate
+    // Only block IPv4/IPv6 rules if it parses as a bare IP — hostnames are checked below
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return ip.is_loopback()
-            || matches!(ip, IpAddr::V4(a) if a.octets()[0] == 169 && a.octets()[1] == 254)
-            // RFC 4291: fe80::/10 is IPv6 link-local — same class of
-            // target as v4 169.254.0.0/16 above.
-            || matches!(ip, IpAddr::V6(a) if (a.segments()[0] & 0xffc0) == 0xfe80);
+        return match ip {
+            IpAddr::V4(a) => {
+                a.is_loopback()
+                    || a.is_unspecified()
+                    || (a.octets()[0] == 169 && a.octets()[1] == 254)
+            }
+            IpAddr::V6(a) => {
+                if let Some(mapped) = a.to_ipv4_mapped() {
+                    return mapped.is_loopback()
+                        || mapped.is_unspecified()
+                        || (mapped.octets()[0] == 169 && mapped.octets()[1] == 254);
+                }
+                a.is_loopback()
+                    || a.is_unspecified()
+                    // RFC 4291: fe80::/10 is IPv6 link-local — same class of
+                    // target as v4 169.254.0.0/16 above.
+                    || (a.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
     }
-    // Reject "localhost" by name too
-    addr.eq_ignore_ascii_case("localhost")
+    // Reject "localhost" and "*.localhost" by name too (RFC 6761)
+    let lc = bare.to_ascii_lowercase();
+    lc == "localhost" || lc.ends_with(".localhost")
 }
 
 /// Address-keyed cache of each peer's host WolfNet IP. Populated from
@@ -233,102 +249,193 @@ pub fn build_node_urls(address: &str, port: u16, path: &str) -> Vec<String> {
     urls
 }
 
-/// Extract the bare host from a target that may be `host`, `host:port`, or
-/// `scheme://host:port/path` (bracketed IPv6 supported). Mirrors the host
-/// parsing in `build_external_urls`.
-fn extract_target_host(target: &str) -> String {
-    let trimmed = target.trim().trim_end_matches('/');
-    let after_scheme = match trimmed.find("://") {
-        Some(i) => &trimmed[i + 3..],
-        None => trimmed,
+/// Parse and strictly validate an external target string (`host`, `host:port`,
+/// bare IPv6, or `http(s)://host[:port]`) using `reqwest::Url::parse`.
+/// Rejects userinfo (`@`), paths, queries, fragments, backslashes, whitespace,
+/// control characters, non-HTTP(S) schemes, invalid ports, and SSRF-blocked hosts.
+fn parse_external_target(target_url: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = target_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\')) {
+        return None;
+    }
+
+    let (scheme, authority) = match trimmed.split_once("://") {
+        Some((sch, rest)) => {
+            let sch_lc = sch.to_ascii_lowercase();
+            if sch_lc != "https" && sch_lc != "http" {
+                return None;
+            }
+            (sch_lc, rest)
+        }
+        None => {
+            if trimmed.contains("://") {
+                return None;
+            }
+            ("https".to_string(), trimmed)
+        }
     };
-    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-    if let Some(rest) = host_port.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest).to_string();
+
+    if authority.is_empty() || authority.contains('/') || authority.contains('@') {
+        return None;
     }
-    match host_port.rfind(':') {
-        Some(pos) if !host_port[..pos].contains(':') => host_port[..pos].to_string(),
-        _ => host_port.to_string(),
+
+    // Preserve support for bare IPv6 literals ("2001:db8::1", "::1").
+    let authority_norm = if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]", authority)
+    } else {
+        authority.to_string()
+    };
+
+    let explicit_port = if let Some(rest) = authority_norm.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let after_bracket = &rest[close + 1..];
+        if after_bracket.is_empty() {
+            None
+        } else {
+            let port_str = after_bracket.strip_prefix(':')?;
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port)
+        }
+    } else if let Some((_host_part, port_str)) = authority_norm.split_once(':') {
+        if port_str.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(port)
+    } else {
+        None
+    };
+
+    let probe = format!("{}://{}/", scheme, authority_norm);
+    let parsed = reqwest::Url::parse(&probe).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
     }
+
+    let host_str = parsed.host_str()?.to_string();
+    if host_str.is_empty() || is_ssrf_blocked_address(&host_str) {
+        return None;
+    }
+
+    Some((scheme, host_str, explicit_port))
 }
 
-/// True only if `target` names a host that is a REGISTERED member of this
-/// cluster. Our `X-WolfStack-Secret` is the fleet-root credential, so it must
-/// never be attached to an outbound request whose host isn't a cluster node —
-/// otherwise an operator- or attacker-supplied URL could capture the secret.
-/// Cross-cluster targets legitimately use a different secret and never needed
-/// ours, so gating this way loses no working behaviour.
+fn canonical_cluster_host(raw: &str) -> Option<String> {
+    let (_, host_str, _) = parse_external_target(raw)?;
+    Some(host_str.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+}
+
+/// True only if the EXACT outbound `full_url` we are about to send parses
+/// cleanly with `reqwest::Url` (no userinfo, http/https only, non-blocked host)
+/// and its host matches a registered member of `nodes`.
+pub fn url_targets_cluster_nodes(nodes: &[crate::agent::Node], full_url: &str) -> bool {
+    let parsed = match reqwest::Url::parse(full_url) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let raw_host = match parsed.host_str() {
+        Some(h) if !h.is_empty() => h,
+        _ => return false,
+    };
+    if is_ssrf_blocked_address(raw_host) {
+        return false;
+    }
+    let host = raw_host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    nodes.iter().any(|n| canonical_cluster_host(&n.address).as_deref() == Some(host.as_str()))
+}
+
+pub fn url_targets_cluster_node(state: &AppState, full_url: &str) -> bool {
+    let nodes = state.cluster.get_all_nodes();
+    url_targets_cluster_nodes(&nodes, full_url)
+}
+
+/// True only if `target` yields at least one valid outbound URL and EVERY
+/// generated URL targets a REGISTERED member of `nodes`. Our
+/// `X-WolfStack-Secret` is the fleet-root credential, so it must never be
+/// attached to an outbound request whose parsed URL host isn't a cluster node.
+pub fn target_is_cluster_nodes(nodes: &[crate::agent::Node], target: &str) -> bool {
+    let urls = build_external_urls(target, "/");
+    !urls.is_empty() && urls.iter().all(|u| url_targets_cluster_nodes(nodes, u))
+}
+
 fn target_is_cluster_node(state: &AppState, target: &str) -> bool {
-    let host = extract_target_host(target).to_ascii_lowercase();
-    if host.is_empty() { return false; }
-    state.cluster.get_all_nodes().iter().any(|n| {
-        let na = extract_target_host(&n.address).to_ascii_lowercase();
-        !na.is_empty() && na == host
-    })
+    let nodes = state.cluster.get_all_nodes();
+    target_is_cluster_nodes(&nodes, target)
+}
+
+/// Return true for browser cross-site requests or top-level navigations.
+fn is_cross_site_or_navigation_request(
+    sec_fetch_site: Option<&str>,
+    sec_fetch_mode: Option<&str>,
+) -> bool {
+    if let Some(s) = sec_fetch_site {
+        let v = s.trim();
+        if !v.is_empty() && !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    if let Some(m) = sec_fetch_mode {
+        let v = m.trim();
+        if v.eq_ignore_ascii_case("navigate") || v.eq_ignore_ascii_case("nested-navigate") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build ordered URLs to try for external (cross-cluster) communication.
-/// All destination nodes run WolfStack (HTTPS 8553, HTTP 8554), so we try those ports
+/// All destination nodes run WolfStack (HTTPS 8553), so we try that port
 /// automatically — the user only needs to provide the hostname.
 pub fn build_external_urls(target_url: &str, path: &str) -> Vec<String> {
-    let trimmed = target_url.trim_end_matches('/');
-
-    // Ensure we have a scheme — prepend https:// if missing
-    let with_scheme = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("https://{}", trimmed)
+    let (scheme, host_str, user_port) = match parse_external_target(target_url) {
+        Some(parts) => parts,
+        None => return Vec::new(),
     };
 
-    // Extract host from URL (scheme://host:port/path → host). A
-    // bracketed IPv6 host ("[2001:db8::1]:8553") splits on the colon
-    // AFTER the closing bracket. A bare IPv6 literal must NOT split at
-    // all — its last group usually parses as a u16 ("::1" → port 1,
-    // host ":"), which both mangles the host and slips it past the
-    // SSRF guard below. Unbracketed-colon-in-head = bare v6 literal.
-    let after_scheme = &with_scheme[with_scheme.find("://").unwrap() + 3..];
-    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let (host, user_port) = match host_port.rfind(':') {
-        Some(pos) if !host_port[pos..].contains(']') => {
-            let head = &host_port[..pos];
-            if head.contains(':') && !head.ends_with(']') {
-                (host_port, None)
-            } else {
-                let port_str = &host_port[pos + 1..];
-                match port_str.parse::<u16>() {
-                    Ok(port) => (head, Some(port)),
-                    Err(_) => (host_port, None),
-                }
-            }
-        }
-        _ => (host_port, None),
-    };
-
-    // SSRF prevention: block loopback and link-local addresses
-    if is_ssrf_blocked_address(host) {
-        return Vec::new();
-    }
-
-    let mut urls = Vec::new();
-
+    let mut candidates = Vec::new();
     // If user specified a port, try their exact URL first
-    if user_port.is_some() {
-        urls.push(format!("{}{}", with_scheme, path));
+    if let Some(port) = user_port {
+        candidates.push(format!("{}://{}:{}{}", scheme, host_str, port, path));
     }
 
-    // Always try WolfStack's main HTTPS port. The old code also tried
-    // http://host:8554 (legacy inter-node), but v23.12 dropped the
-    // second listener for CA-signed-cert peers — and HTTPS-with-cert-
-    // bypass already reaches self-signed peers via the main port, so
-    // the 8554 attempt was always redundant when the main port is
-    // reachable. Cross-cluster operators wanting plain HTTP can still
-    // pass an explicit `http://host:port` URL — that's why we try the
-    // user-supplied URL first above.
+    // Always try WolfStack's main HTTPS port.
     if user_port != Some(8553) {
-        urls.push(format!("https://{}:8553{}", crate::netaddr::bracket_host(host), path));
+        candidates.push(format!("https://{}:8553{}", host_str, path));
     }
 
-    urls
+    candidates
+        .into_iter()
+        .filter(|u| {
+            reqwest::Url::parse(u)
+                .map(|parsed| {
+                    parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.host_str() == Some(host_str.as_str())
+                })
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 /// Progress state for PBS restore operations
@@ -9929,6 +10036,16 @@ pub async fn remote_storage_list(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
+    if session_is_read_only(&req, &state) {
+        return read_only_forbidden("probing remote migration targets is not available");
+    }
+    let sec_fetch_site = req.headers().get("Sec-Fetch-Site").and_then(|v| v.to_str().ok());
+    let sec_fetch_mode = req.headers().get("Sec-Fetch-Mode").and_then(|v| v.to_str().ok());
+    if is_cross_site_or_navigation_request(sec_fetch_site, sec_fetch_mode) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "Cross-site or top-level navigation requests are not permitted"
+        }));
+    }
 
     let target = match query.get("url") {
         Some(u) if !u.is_empty() => u.clone(),
@@ -9936,16 +10053,17 @@ pub async fn remote_storage_list(
     };
 
     let urls = build_external_urls(&target, "/api/storage/list");
+    if urls.is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid or disallowed target URL"}));
+    }
     let client = &*API_HTTP_CLIENT;
-    // Only hand our cluster secret to a genuine cluster node — never to an
-    // arbitrary operator-supplied URL (which could be attacker-controlled and
-    // would capture the fleet-root credential).
-    let attach_secret = target_is_cluster_node(&state, &target);
 
     let mut last_err = String::new();
     for url in &urls {
         let mut rb = client.get(url).timeout(std::time::Duration::from_secs(10));
-        if attach_secret {
+        // Only hand our cluster secret to an exact parsed URL whose host is a
+        // registered cluster node — never to an attacker-supplied target.
+        if url_targets_cluster_node(&state, url) {
             rb = rb.peer_auth(state.cluster_secret.clone());
         }
         match rb.send().await
@@ -10019,7 +10137,15 @@ pub async fn storage_filesystems(req: HttpRequest, state: web::Data<AppState>) -
 
 /// GET /api/storage/list — list available storage locations (Proxmox-aware)
 pub async fn storage_list(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
-    if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let has_transfer_token = req.headers().get("X-Transfer-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(peek_transfer_token)
+        .unwrap_or(false);
+    if !has_transfer_token
+        && let Err(resp) = require_auth(&req, &state)
+    {
+        return resp;
+    }
 
     let is_pve = containers::is_proxmox();
 
@@ -13142,6 +13268,9 @@ pub struct DockerMigrateRequest {
     /// silently drop mounts they expected to keep.
     #[serde(default)]
     pub volume_mode: Option<containers::VolumeMode>,
+    /// One-time transfer token for migrating to a destination outside this cluster.
+    #[serde(default)]
+    pub target_token: Option<String>,
 }
 pub async fn docker_migrate(
     req: HttpRequest,
@@ -13153,6 +13282,21 @@ pub async fn docker_migrate(
     let id = path.into_inner();
     let remove = body.remove_source.unwrap_or(false);
     let volume_mode = body.volume_mode.unwrap_or(containers::VolumeMode::Declare);
+    if build_external_urls(&body.target_url, "/api/containers/docker/import").is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Invalid or disallowed target URL"
+        }));
+    }
+    let is_cluster_peer = target_is_cluster_node(&state, &body.target_url);
+    let target_token = body.target_token.as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.bytes().any(|b| b.is_ascii_control()))
+        .map(str::to_string);
+    if !is_cluster_peer && target_token.is_none() {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Target is not a registered cluster node. Join the node to the cluster first or supply target_token."
+        }));
+    }
     // web::block, NOT a direct call: docker_migrate is fully blocking (docker
     // commit, docker save, curl transfers of the image and every copied
     // volume) and can run for minutes. Called inline it pins an actix worker
@@ -13162,9 +13306,16 @@ pub async fn docker_migrate(
     // (RutgerDiehard, 2026-08-07). It also blocked every other request that
     // landed on the same worker.
     let target_url = body.target_url.clone();
-    let secret = state.cluster_secret.clone();
+    let secret = is_cluster_peer.then(|| state.cluster_secret.clone());
     let result = web::block(move || {
-        containers::docker_migrate(&id, &target_url, remove, &secret, volume_mode)
+        containers::docker_migrate(
+            &id,
+            &target_url,
+            remove,
+            secret.as_deref(),
+            target_token.as_deref(),
+            volume_mode,
+        )
     }).await;
 
     match result {
@@ -16954,6 +17105,9 @@ pub async fn lxc_migrate_external(
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid container name"}));
     }
     let target_url = body.target_url.clone();
+    if build_external_urls(&target_url, "/api/storage/list").is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid or disallowed target URL"}));
+    }
     let target_token = body.target_token.clone();
     let storage_val = body.storage.as_deref().unwrap_or("").to_string();
     let ext_target_bridge = body.target_bridge.as_deref()
@@ -16970,12 +17124,11 @@ pub async fn lxc_migrate_external(
         None
     };
     let cluster_secret = state.cluster_secret.clone();
-    // Attach our cluster secret only when the destination is a member of THIS
-    // cluster. A genuine external cluster authenticates with `target_token`
-    // (federation), never with our fleet-root secret — so gating this way
-    // stops the secret leaking to an arbitrary destination without changing
-    // any working migration path.
-    let attach_secret = target_is_cluster_node(&state, &target_url);
+    // Attach our cluster secret only when the exact outbound URL targets a
+    // registered member of THIS cluster. A genuine external cluster
+    // authenticates with `target_token` (federation), never with our
+    // fleet-root secret.
+    let cluster_nodes = state.cluster.get_all_nodes();
     let tasks = state.migration_tasks.clone();
 
     // Create task entry
@@ -16995,7 +17148,7 @@ pub async fn lxc_migrate_external(
             // Just check connectivity — any HTTP response means the destination is running
             let mut rb = preflight_client.get(url)
                 .timeout(std::time::Duration::from_secs(10));
-            if attach_secret {
+            if url_targets_cluster_nodes(&cluster_nodes, url) {
                 rb = rb.peer_auth(cluster_secret.clone());
             }
             match rb.send().await
@@ -17013,7 +17166,9 @@ pub async fn lxc_migrate_external(
         // anything is stopped or exported — zero downtime on a clash. The
         // token is only peeked by the check endpoint, never spent.
         let check_urls = build_external_urls(&target_url, "/api/containers/lxc/import-name-check");
-        let secret_for_check = attach_secret.then(|| cluster_secret.clone());
+        let check_is_cluster = !check_urls.is_empty()
+            && check_urls.iter().all(|u| url_targets_cluster_nodes(&cluster_nodes, u));
+        let secret_for_check = check_is_cluster.then(|| cluster_secret.clone());
         if let Some(ref rn) = requested_name
             && remote_lxc_name_taken(&check_urls, rn, secret_for_check.as_deref(), Some(&target_token)).await
         {
@@ -17107,7 +17262,7 @@ pub async fn lxc_migrate_external(
             let mut rb = client.post(import_url)
                 .timeout(std::time::Duration::from_secs(600))
                 .header("X-Transfer-Token", &target_token);
-            if attach_secret {
+            if url_targets_cluster_nodes(&cluster_nodes, import_url) {
                 rb = rb.peer_auth(cluster_secret.clone());
             }
             match rb.multipart(form)
@@ -17896,7 +18051,12 @@ pub async fn docker_import_spec(
     body: web::Json<serde_json::Value>,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
-    if require_cluster_auth(&req, &state).is_err()
+    let has_token = req.headers().get("X-Transfer-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(peek_transfer_token)
+        .unwrap_or(false);
+    if !has_token
+        && require_cluster_auth(&req, &state).is_err()
         && let Err(resp) = require_auth(&req, &state) { return resp; }
     let name = match query.get("name") {
         Some(n) if crate::auth::is_safe_name(n) => n.clone(),
@@ -17921,7 +18081,12 @@ pub async fn docker_import_volume(
     mut payload: web::Payload,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
-    if require_cluster_auth(&req, &state).is_err()
+    let has_token = req.headers().get("X-Transfer-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(peek_transfer_token)
+        .unwrap_or(false);
+    if !has_token
+        && require_cluster_auth(&req, &state).is_err()
         && let Err(resp) = require_auth(&req, &state) { return resp; }
     // Two restore modes: a named volume (by name) or a bind mount (by absolute
     // path). The bind path is validated again in docker_restore_bind — this is
@@ -53039,6 +53204,87 @@ mod external_url_tests {
         // CIDR suffix on the reported IP is stripped before lookup.
         let c = wolfnet_ip_conflicts(&["10.10.10.5/24".into()], &routes, &live, &stale, "10.0.0.99");
         assert_eq!(c, vec!["10.10.10.5".to_string()]);
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_unspecified_mapped_v6_and_sub_localhost() {
+        assert!(is_ssrf_blocked_address("0.0.0.0"));
+        assert!(is_ssrf_blocked_address("::"));
+        assert!(is_ssrf_blocked_address("[::]"));
+        assert!(is_ssrf_blocked_address("::ffff:127.0.0.1"));
+        assert!(is_ssrf_blocked_address("[::ffff:127.0.0.1]"));
+        assert!(is_ssrf_blocked_address("::ffff:0.0.0.0"));
+        assert!(is_ssrf_blocked_address("::ffff:169.254.169.254"));
+        assert!(is_ssrf_blocked_address("sub.localhost"));
+        assert!(is_ssrf_blocked_address("SUB.LOCALHOST"));
+    }
+
+    #[test]
+    fn cluster_target_checks_reject_userinfo_smuggling_and_unspecified_hosts() {
+        use super::{target_is_cluster_nodes, url_targets_cluster_nodes};
+
+        fn node(addr: &str) -> crate::agent::Node {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("node-{}", addr),
+                "hostname": "ws-node",
+                "address": addr,
+                "port": 8553,
+                "last_seen": 0,
+                "metrics": null,
+                "components": [],
+                "online": true,
+                "is_self": false
+            })).unwrap()
+        }
+
+        let nodes = vec![node("0.0.0.0"), node("10.0.0.9"), node("fd00:10::7")];
+
+        // GHSA-gj5f-w7q6-j4rj PoC and variants must produce no URLs and never match a node.
+        for bad in [
+            "https://0.0.0.0:x@10.250.9.3",
+            "https://10.0.0.9:x@attacker.example",
+            "https://10.0.0.9:8553@attacker.example",
+            "http://[fd00:10::7]:x@attacker.example",
+            "https://user@127.0.0.1:8553",
+            "https://0.0.0.0:8553",
+        ] {
+            assert!(build_external_urls(bad, "/api/storage/list").is_empty(), "expected empty URLs for {bad}");
+            assert!(!target_is_cluster_nodes(&nodes, bad), "expected false target match for {bad}");
+            assert!(!url_targets_cluster_nodes(&nodes, bad), "expected false url match for {bad}");
+        }
+
+        // Legitimate registered peers match.
+        for ok in [
+            "10.0.0.9",
+            "https://10.0.0.9:8553",
+            "fd00:10::7",
+            "https://[fd00:10::7]:8553",
+        ] {
+            let urls = build_external_urls(ok, "/api/storage/list");
+            assert!(!urls.is_empty(), "expected valid URLs for {ok}");
+            assert!(target_is_cluster_nodes(&nodes, ok), "expected true target match for {ok}");
+            for u in &urls {
+                assert!(url_targets_cluster_nodes(&nodes, u), "expected true url match for {u}");
+            }
+        }
+
+        // Unregistered external host builds valid URLs, but never receives the cluster secret.
+        let ext_urls = build_external_urls("10.250.9.3", "/api/storage/list");
+        assert_eq!(ext_urls, vec!["https://10.250.9.3:8553/api/storage/list".to_string()]);
+        assert!(!target_is_cluster_nodes(&nodes, "10.250.9.3"));
+        assert!(!url_targets_cluster_nodes(&nodes, &ext_urls[0]));
+    }
+
+    #[test]
+    fn cross_site_and_navigation_gate_behaves_correctly() {
+        use super::is_cross_site_or_navigation_request;
+
+        assert!(is_cross_site_or_navigation_request(Some("cross-site"), None));
+        assert!(is_cross_site_or_navigation_request(Some("same-site"), None));
+        assert!(is_cross_site_or_navigation_request(Some("same-origin"), Some("navigate")));
+        assert!(is_cross_site_or_navigation_request(None, Some("nested-navigate")));
+        assert!(!is_cross_site_or_navigation_request(Some("same-origin"), Some("cors")));
+        assert!(!is_cross_site_or_navigation_request(None, None));
     }
 }
 

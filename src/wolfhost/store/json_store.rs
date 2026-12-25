@@ -112,6 +112,17 @@ impl<T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static> DataStore<
         Ok(())
     }
 
+    pub async fn try_update_with<F, R, E>(&self, f: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut Vec<T>) -> Result<R, E>,
+        E: From<String>,
+    {
+        let mut items = self.cache.write().await;
+        let out = f(&mut items)?;
+        self.persist(&items).await.map_err(E::from)?;
+        Ok(out)
+    }
+
     async fn persist(&self, items: &[T]) -> Result<(), String> {
         match &self.backend {
             StorageBackend::Json(store) => {

@@ -1,6 +1,9 @@
 use actix_web::{web, HttpRequest, HttpResponse};
 use crate::wolfhost::AppState;
 use crate::wolfhost::models::certificate::{Certificate, CertificateStatus, CertificateType, CreateCertificateRequest};
+use crate::wolfhost::models::domain::{
+    customer_exclusively_owns_native_domain, normalize_and_validate_domain, normalize_domain_key,
+};
 use crate::wolfhost::models::service::ServiceBackend;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -98,6 +101,10 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
     };
 
     let r = body.into_inner();
+    let domain = match normalize_and_validate_domain(&r.domain) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
     let services = state.services.list().await;
     let service = match services.iter().find(|s| s.id == r.service_id && s.customer_id == customer_id) {
         Some(s) => s.clone(),
@@ -111,7 +118,17 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
             let da_pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
             let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &da_pass);
 
-            if let Err(e) = da.request_letsencrypt(&r.domain).await {
+            let da_domains = match da.list_domains(&service.da_username).await {
+                Ok(ds) => ds,
+                Err(e) => return HttpResponse::BadGateway().json(serde_json::json!({"error": format!("DirectAdmin list_domains failed: {}", e)})),
+            };
+            if !da_domains.iter().any(|d| normalize_domain_key(d) == domain) {
+                return HttpResponse::Forbidden().json(serde_json::json!({
+                    "error": format!("Domain `{}` is not part of this account", domain)
+                }));
+            }
+
+            if let Err(e) = da.request_letsencrypt(&domain).await {
                 return HttpResponse::InternalServerError().json(serde_json::json!({"error": format!("DirectAdmin: {}", e)}));
             }
 
@@ -120,7 +137,7 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
                 id: uuid::Uuid::new_v4().to_string(),
                 service_id: r.service_id.clone(),
                 customer_id: customer_id.clone(),
-                domain: r.domain.clone(),
+                domain: domain.clone(),
                 cert_type: r.cert_type.clone(),
                 status: CertificateStatus::Active,
                 issued_at: now.to_rfc3339(),
@@ -137,16 +154,22 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
             return HttpResponse::Created().json(serde_json::json!({
                 "id": cert_id,
                 "status": "active",
-                "message": format!("SSL certificate for {} issued via DirectAdmin.", r.domain),
+                "message": format!("SSL certificate for {} issued via DirectAdmin.", domain),
             }));
         }
+    }
+
+    let stored_domains = state.domains.list().await;
+    if !customer_exclusively_owns_native_domain(&customer_id, Some(&service.id), &domain, &services, &stored_domains) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": format!("Domain `{}` is not part of this service", domain)
+        }));
     }
 
     if service.container_ip.is_empty() {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "Service container is not provisioned yet"}));
     }
 
-    let domain = r.domain.clone();
     let container_ip = service.container_ip.clone();
 
     // Get the admin's support email for certbot registration
@@ -262,6 +285,10 @@ pub async fn upload_custom(
     };
 
     let r = body.into_inner();
+    let domain = match normalize_and_validate_domain(&r.domain) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
     if r.certificate_pem.trim().is_empty() || r.private_key_pem.trim().is_empty() {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Both certificate and private key are required"
@@ -284,18 +311,11 @@ pub async fn upload_custom(
                 "error": "No container provisioned for this service"
             }));
         }
-        // The domain must be this service's primary or one of the
-        // customer's addon domains — same ownership bar the
-        // domain-scoped tools apply.
-        let owns_domain = service.domain.eq_ignore_ascii_case(&r.domain)
-            || state.domains.list().await.iter().any(|d| {
-                d.customer_id == customer_id
-                    && d.service_id == service.id
-                    && d.name.eq_ignore_ascii_case(&r.domain)
-            });
-        if !owns_domain {
+        // The domain must be exclusively owned by this service.
+        let stored_domains = state.domains.list().await;
+        if !customer_exclusively_owns_native_domain(&customer_id, Some(&service.id), &domain, &services, &stored_domains) {
             return HttpResponse::Forbidden().json(serde_json::json!({
-                "error": format!("Domain `{}` is not part of this service", r.domain)
+                "error": format!("Domain `{}` is not part of this service", domain)
             }));
         }
         let x509 = match openssl::x509::X509::from_pem(r.certificate_pem.trim().as_bytes()) {
@@ -319,7 +339,7 @@ pub async fn upload_custom(
         let expires_at = x509.not_after().to_string();
         if let Err(e) = crate::wolfhost::provisioning::native_tools::install_custom_cert(
             &service,
-            &r.domain,
+            &domain,
             &r.certificate_pem,
             &r.private_key_pem,
             &r.ca_bundle_pem,
@@ -333,7 +353,7 @@ pub async fn upload_custom(
             id: uuid::Uuid::new_v4().to_string(),
             service_id: r.service_id.clone(),
             customer_id: customer_id.clone(),
-            domain: r.domain.clone(),
+            domain: domain.clone(),
             cert_type: CertificateType::Custom,
             status: CertificateStatus::Active,
             issued_at: now.clone(),
@@ -348,7 +368,7 @@ pub async fn upload_custom(
         return HttpResponse::Created().json(serde_json::json!({
             "id": cert_id,
             "status": "active",
-            "message": format!("Custom certificate installed for {}.", r.domain),
+            "message": format!("Custom certificate installed for {}.", domain),
         }));
     }
 
@@ -362,8 +382,20 @@ pub async fn upload_custom(
     let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&inst.admin_password_enc);
     let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&inst.url, &inst.admin_user, &pass);
 
+    let da_domains = match da.list_domains(&service.da_username).await {
+        Ok(ds) => ds,
+        Err(e) => return HttpResponse::BadGateway().json(serde_json::json!({
+            "error": format!("DirectAdmin list_domains failed: {}", e)
+        })),
+    };
+    if !da_domains.iter().any(|d| normalize_domain_key(d) == domain) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": format!("Domain `{}` is not part of this account", domain)
+        }));
+    }
+
     let ca_bundle = if r.ca_bundle_pem.trim().is_empty() { None } else { Some(r.ca_bundle_pem.as_str()) };
-    if let Err(e) = da.upload_certificate(&r.domain, &r.certificate_pem, &r.private_key_pem, ca_bundle).await {
+    if let Err(e) = da.upload_certificate(&domain, &r.certificate_pem, &r.private_key_pem, ca_bundle).await {
         return HttpResponse::InternalServerError().json(serde_json::json!({
             "error": format!("DirectAdmin rejected certificate: {}", e)
         }));
@@ -378,7 +410,7 @@ pub async fn upload_custom(
         id: uuid::Uuid::new_v4().to_string(),
         service_id: r.service_id.clone(),
         customer_id: customer_id.clone(),
-        domain: r.domain.clone(),
+        domain: domain.clone(),
         cert_type: CertificateType::Custom,
         status: CertificateStatus::Active,
         issued_at: now.clone(),
@@ -394,7 +426,7 @@ pub async fn upload_custom(
     HttpResponse::Created().json(serde_json::json!({
         "id": cert_id,
         "status": "active",
-        "message": format!("Custom certificate installed for {}.", r.domain),
+        "message": format!("Custom certificate installed for {}.", domain),
     }))
 }
 
@@ -412,6 +444,10 @@ pub async fn delete_custom(
     };
 
     let r = body.into_inner();
+    let domain = match normalize_and_validate_domain(&r.domain) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
     let services = state.services.list().await;
     let service = match services.iter().find(|s| s.id == r.service_id && s.customer_id == customer_id) {
         Some(s) => s.clone(),
@@ -428,19 +464,14 @@ pub async fn delete_custom(
             }));
         }
         // Same ownership bar as upload_custom — the domain must be
-        // this service's primary or one of the customer's addons.
-        let owns_domain = service.domain.eq_ignore_ascii_case(&r.domain)
-            || state.domains.list().await.iter().any(|d| {
-                d.customer_id == customer_id
-                    && d.service_id == service.id
-                    && d.name.eq_ignore_ascii_case(&r.domain)
-            });
-        if !owns_domain {
+        // exclusively owned by this service.
+        let stored_domains = state.domains.list().await;
+        if !customer_exclusively_owns_native_domain(&customer_id, Some(&service.id), &domain, &services, &stored_domains) {
             return HttpResponse::Forbidden().json(serde_json::json!({
-                "error": format!("Domain `{}` is not part of this service", r.domain)
+                "error": format!("Domain `{}` is not part of this service", domain)
             }));
         }
-        if let Err(e) = crate::wolfhost::provisioning::native_tools::remove_custom_cert(&service, &r.domain).await {
+        if let Err(e) = crate::wolfhost::provisioning::native_tools::remove_custom_cert(&service, &domain).await {
             return HttpResponse::InternalServerError().json(serde_json::json!({"error": e}));
         }
     } else {
@@ -453,7 +484,18 @@ pub async fn delete_custom(
         };
         let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&inst.admin_password_enc);
         let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&inst.url, &inst.admin_user, &pass);
-        if let Err(e) = da.delete_certificate(&r.domain).await {
+        let da_domains = match da.list_domains(&service.da_username).await {
+            Ok(ds) => ds,
+            Err(e) => return HttpResponse::BadGateway().json(serde_json::json!({
+                "error": format!("DirectAdmin list_domains failed: {}", e)
+            })),
+        };
+        if !da_domains.iter().any(|d| normalize_domain_key(d) == domain) {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "error": format!("Domain `{}` is not part of this account", domain)
+            }));
+        }
+        if let Err(e) = da.delete_certificate(&domain).await {
             return HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": format!("DirectAdmin: {}", e)
             }));
@@ -464,13 +506,13 @@ pub async fn delete_custom(
     // tab matches DA. Don't fail the whole call if this hiccups —
     // the source of truth is DA, the local rows are display cache.
     let cust = customer_id.clone();
-    let dom = r.domain.clone();
+    let dom = domain.clone();
     let _ = state.certificates.update_with(move |items| {
-        items.retain(|c| !(c.customer_id == cust && c.domain == dom));
+        items.retain(|c| !(c.customer_id == cust && normalize_domain_key(&c.domain) == dom));
     }).await;
 
     HttpResponse::Ok().json(serde_json::json!({
         "status": "removed",
-        "message": format!("Certificate removed for {}.", r.domain),
+        "message": format!("Certificate removed for {}.", domain),
     }))
 }

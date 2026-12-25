@@ -3,6 +3,7 @@ use std::process::Command;
 /// Create nginx reverse proxy on the HOST to forward domain traffic to container.
 /// Includes a /.well-known/acme-challenge/ passthrough so certbot can verify domains.
 pub fn setup_host_reverse_proxy(domain: &str, container_ip: &str) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     log::info!("Setting up reverse proxy: {} -> {}", domain, container_ip);
 
     // Create ACME webroot directory on the host
@@ -58,6 +59,7 @@ server {{
 /// The nginx vhost must already exist (setup_host_reverse_proxy must be called first).
 /// Certbot uses the webroot method with /var/www/acme as the webroot.
 pub fn request_ssl_certificate(domain: &str, container_ip: &str, email: &str) -> Result<String, String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     log::info!("Requesting SSL certificate for {} (email: {})", domain, email);
 
     // Ensure ACME webroot exists
@@ -192,6 +194,7 @@ fn nginx_test_and_reload() -> Result<(), String> {
 
 /// Remove nginx reverse proxy and FTP forwarding for a domain
 pub fn teardown_proxy(domain: &str, _container_ip: &str) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     let link_path = format!("/etc/nginx/sites-enabled/wh-{}", domain);
     let conf_path = format!("/etc/nginx/sites-available/wh-{}", domain);
     std::fs::remove_file(&link_path).ok();

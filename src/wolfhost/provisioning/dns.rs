@@ -139,6 +139,7 @@ fn pdns_request(method: &str, path: &str, body: &serde_json::Value) -> Result<se
 
 /// Create a DNS zone for a domain with default records
 pub fn create_zone(domain: &str, host_ip: &str, ns1: &str, ns2: &str) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     log::info!("Creating DNS zone for {} (IP: {}, NS: {}, {})", domain, host_ip, ns1, ns2);
 
     let zone = serde_json::json!({
@@ -191,6 +192,7 @@ pub fn create_zone(domain: &str, host_ip: &str, ns1: &str, ns2: &str) -> Result<
 
 /// Delete a DNS zone
 pub fn delete_zone(domain: &str) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     pdns_request("DELETE", &format!("/zones/{}.", domain), &serde_json::json!({}))?;
     Ok(())
 }
@@ -203,11 +205,13 @@ pub fn list_zones() -> Result<Vec<serde_json::Value>, String> {
 
 /// Get all records for a zone
 pub fn get_zone_records(domain: &str) -> Result<serde_json::Value, String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     pdns_get(&format!("/zones/{}.", domain))
 }
 
 /// Add or update a DNS record
 pub fn set_record(domain: &str, name: &str, rtype: &str, content: &str, ttl: u32) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     // Ensure name is fully qualified
     let fqdn = if name == "@" || name.is_empty() {
         format!("{}.", domain)
@@ -233,6 +237,7 @@ pub fn set_record(domain: &str, name: &str, rtype: &str, content: &str, ttl: u32
 
 /// Delete a DNS record
 pub fn delete_record(domain: &str, name: &str, rtype: &str) -> Result<(), String> {
+    let domain = &crate::wolfhost::models::domain::normalize_and_validate_domain(domain)?;
     let fqdn = if name == "@" || name.is_empty() {
         format!("{}.", domain)
     } else if name.ends_with('.') {

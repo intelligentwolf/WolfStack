@@ -235,6 +235,7 @@ async fn container_stats(req: actix_web::HttpRequest, state: web::Data<std::sync
 }
 
 async fn dns_records(req: actix_web::HttpRequest, state: web::Data<std::sync::Arc<crate::wolfhost::AppState>>) -> actix_web::HttpResponse {
+    use crate::wolfhost::models::domain::{customer_exclusively_owns_native_domain, normalize_and_validate_domain, normalize_domain_key};
     use crate::wolfhost::models::service::ServiceBackend;
 
     let customer_id = match auth::get_customer_id(&req, &state).await {
@@ -243,65 +244,45 @@ async fn dns_records(req: actix_web::HttpRequest, state: web::Data<std::sync::Ar
     };
 
     let services = state.services.list().await;
+    let stored_domains = state.domains.list().await;
     let my_services: Vec<_> = services.iter().filter(|s| s.customer_id == customer_id).collect();
 
     // Collect all domains — from service.domain field, from domains store, and from DA
     let mut my_domains: Vec<String> = Vec::new();
-    for svc in &my_services {
-        // Add the service's primary domain if set
-        if !svc.domain.is_empty() && !my_domains.contains(&svc.domain) {
-            my_domains.push(svc.domain.clone());
-        }
+    let mut da_domains: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut all_records = Vec::new();
 
+    for svc in &my_services {
         if svc.backend == ServiceBackend::DirectAdmin && !svc.da_instance_id.is_empty() {
+            if let Ok(norm) = normalize_and_validate_domain(&svc.domain)
+                && !my_domains.contains(&norm)
+            {
+                my_domains.push(norm);
+            }
             // Get domains live from DA
             let instances = state.da_instances.list().await;
             if let Some(da_inst) = instances.iter().find(|i| i.id == svc.da_instance_id) {
                 let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
                 let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &pass);
                 if let Ok(domains) = da.list_domains(&svc.da_username).await {
-                    for d in domains {
-                        if !my_domains.contains(&d) {
-                            my_domains.push(d);
+                    for d in &domains {
+                        let norm = normalize_domain_key(d);
+                        if !norm.is_empty() && !my_domains.contains(&norm) {
+                            my_domains.push(norm.clone());
                         }
-                    }
-                }
-            }
-        } else {
-            // Get domains from local store
-            let domains = state.domains.list().await;
-            for d in domains.iter().filter(|d| d.service_id == svc.id && d.customer_id == customer_id) {
-                if !my_domains.contains(&d.name) {
-                    my_domains.push(d.name.clone());
-                }
-            }
-        }
-    }
-
-    // Fetch DNS records — from DA for DA services, from PowerDNS for native
-    let mut all_records = Vec::new();
-    let mut da_domains: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // Track which domains are DA-managed
-    for svc in &my_services {
-        if svc.backend == ServiceBackend::DirectAdmin && !svc.da_instance_id.is_empty() {
-            let instances = state.da_instances.list().await;
-            if let Some(da_inst) = instances.iter().find(|i| i.id == svc.da_instance_id) {
-                let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
-                let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &pass);
-                if let Ok(domains) = da.list_domains(&svc.da_username).await {
-                    for domain in &domains {
-                        da_domains.insert(domain.clone());
-                        if let Ok(records) = da.list_dns_records(domain).await {
+                        if !norm.is_empty() {
+                            da_domains.insert(norm.clone());
+                        }
+                        if let Ok(records) = da.list_dns_records(d).await {
                             for r in records {
                                 if r.record_type == "SOA" || r.record_type == "NS" { continue; }
                                 let full_name = if r.name.is_empty() || r.name == "@" {
-                                    format!("{}.", domain)
+                                    format!("{}.", norm)
                                 } else {
-                                    format!("{}.{}.", r.name, domain)
+                                    format!("{}.{}.", r.name, norm)
                                 };
                                 all_records.push(serde_json::json!({
-                                    "domain": domain,
+                                    "domain": norm,
                                     "name": full_name,
                                     "type": r.record_type,
                                     "content": r.value,
@@ -311,6 +292,23 @@ async fn dns_records(req: actix_web::HttpRequest, state: web::Data<std::sync::Ar
                             }
                         }
                     }
+                }
+            }
+        } else {
+            // Native service — only expose domains exclusively owned by this customer
+            if !svc.domain.is_empty()
+                && customer_exclusively_owns_native_domain(&customer_id, Some(&svc.id), &svc.domain, &services, &stored_domains)
+                && let Ok(norm) = normalize_and_validate_domain(&svc.domain)
+                && !my_domains.contains(&norm)
+            {
+                my_domains.push(norm);
+            }
+            for d in stored_domains.iter().filter(|d| d.service_id == svc.id && d.customer_id == customer_id) {
+                if customer_exclusively_owns_native_domain(&customer_id, Some(&svc.id), &d.name, &services, &stored_domains)
+                    && let Ok(norm) = normalize_and_validate_domain(&d.name)
+                    && !my_domains.contains(&norm)
+                {
+                    my_domains.push(norm);
                 }
             }
         }
@@ -347,7 +345,24 @@ async fn dns_records(req: actix_web::HttpRequest, state: web::Data<std::sync::Ar
     }))
 }
 
+fn dns_short_name<'a>(name: &'a str, normalized_domain: &str) -> &'a str {
+    let trimmed = name.trim_end_matches('.');
+    let trimmed_lc = trimmed.to_ascii_lowercase();
+    let suffix = format!(".{}", normalized_domain);
+    if trimmed.is_empty() || trimmed == "@" || trimmed_lc == normalized_domain {
+        "@"
+    } else if trimmed_lc.ends_with(&suffix) {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else {
+        trimmed
+    }
+}
+
 async fn dns_set_record(req: actix_web::HttpRequest, state: web::Data<std::sync::Arc<crate::wolfhost::AppState>>, body: web::Json<serde_json::Value>) -> actix_web::HttpResponse {
+    use crate::wolfhost::models::domain::{
+        customer_exclusively_owns_native_domain, normalize_and_validate_domain,
+        normalize_domain_key, validate_dns_record_name,
+    };
     use crate::wolfhost::models::service::ServiceBackend;
 
     let customer_id = match auth::get_customer_id(&req, &state).await {
@@ -355,8 +370,15 @@ async fn dns_set_record(req: actix_web::HttpRequest, state: web::Data<std::sync:
         None => return actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "Not authenticated"})),
     };
 
-    let domain = body["domain"].as_str().unwrap_or("");
+    let raw_domain = body["domain"].as_str().unwrap_or("");
+    let domain = match normalize_and_validate_domain(raw_domain) {
+        Ok(d) => d,
+        Err(e) => return actix_web::HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
     let name = body["name"].as_str().unwrap_or("");
+    if let Err(e) = validate_dns_record_name(name, &domain) {
+        return actix_web::HttpResponse::BadRequest().json(serde_json::json!({"error": e}));
+    }
     let rtype = body["type"].as_str().unwrap_or("");
     let content = body["content"].as_str().unwrap_or("");
     let ttl = body["ttl"].as_u64().unwrap_or(3600) as u32;
@@ -368,35 +390,43 @@ async fn dns_set_record(req: actix_web::HttpRequest, state: web::Data<std::sync:
     });
 
     if let Some(svc) = da_service {
-        // Route through DirectAdmin DNS API
+        // Route through DirectAdmin DNS API — verify this DA account owns the domain
         let instances = state.da_instances.list().await;
         if let Some(da_inst) = instances.iter().find(|i| i.id == svc.da_instance_id) {
             let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
             let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &pass);
-            // Strip the domain suffix from the name for DA (DA wants just the subdomain part)
-            let short_name = name.trim_end_matches('.').trim_end_matches(domain).trim_end_matches('.');
-            let short_name = if short_name.is_empty() { "@" } else { short_name };
-            return match da.add_dns_record(domain, rtype, short_name, content, ttl).await {
+            let da_domains = match da.list_domains(&svc.da_username).await {
+                Ok(ds) => ds,
+                Err(e) => return actix_web::HttpResponse::BadGateway().json(serde_json::json!({"error": format!("DirectAdmin list_domains failed: {}", e)})),
+            };
+            if !da_domains.iter().any(|d| normalize_domain_key(d) == domain) {
+                return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "Domain not found"}));
+            }
+            let short_name = dns_short_name(name, &domain);
+            return match da.add_dns_record(&domain, rtype, short_name, content, ttl).await {
                 Ok(_) => actix_web::HttpResponse::Ok().json(serde_json::json!({"status": "updated"})),
                 Err(e) => actix_web::HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
             };
         }
     }
 
-    // Native — verify ownership and use PowerDNS
-    let owns_domain = services.iter().any(|s| s.customer_id == customer_id && s.domain == domain)
-        || state.domains.list().await.iter().any(|d| d.customer_id == customer_id && d.name == domain);
-    if !owns_domain {
+    // Native — verify exclusive ownership and use PowerDNS
+    let stored_domains = state.domains.list().await;
+    if !customer_exclusively_owns_native_domain(&customer_id, None, &domain, &services, &stored_domains) {
         return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "Domain not found"}));
     }
 
-    match crate::wolfhost::provisioning::dns::set_record(domain, name, rtype, content, ttl) {
+    match crate::wolfhost::provisioning::dns::set_record(&domain, name, rtype, content, ttl) {
         Ok(_) => actix_web::HttpResponse::Ok().json(serde_json::json!({"status": "updated"})),
         Err(e) => actix_web::HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
     }
 }
 
 async fn dns_delete_record(req: actix_web::HttpRequest, state: web::Data<std::sync::Arc<crate::wolfhost::AppState>>, body: web::Json<serde_json::Value>) -> actix_web::HttpResponse {
+    use crate::wolfhost::models::domain::{
+        customer_exclusively_owns_native_domain, normalize_and_validate_domain,
+        normalize_domain_key, validate_dns_record_name,
+    };
     use crate::wolfhost::models::service::ServiceBackend;
 
     let customer_id = match auth::get_customer_id(&req, &state).await {
@@ -404,8 +434,15 @@ async fn dns_delete_record(req: actix_web::HttpRequest, state: web::Data<std::sy
         None => return actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "Not authenticated"})),
     };
 
-    let domain = body["domain"].as_str().unwrap_or("");
+    let raw_domain = body["domain"].as_str().unwrap_or("");
+    let domain = match normalize_and_validate_domain(raw_domain) {
+        Ok(d) => d,
+        Err(e) => return actix_web::HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
     let name = body["name"].as_str().unwrap_or("");
+    if let Err(e) = validate_dns_record_name(name, &domain) {
+        return actix_web::HttpResponse::BadRequest().json(serde_json::json!({"error": e}));
+    }
     let rtype = body["type"].as_str().unwrap_or("");
     let content = body["content"].as_str().unwrap_or("");
 
@@ -419,23 +456,28 @@ async fn dns_delete_record(req: actix_web::HttpRequest, state: web::Data<std::sy
         if let Some(da_inst) = instances.iter().find(|i| i.id == svc.da_instance_id) {
             let pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
             let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &pass);
-            let short_name = name.trim_end_matches('.').trim_end_matches(domain).trim_end_matches('.');
-            let short_name = if short_name.is_empty() { "@" } else { short_name };
-            return match da.delete_dns_record(domain, rtype, short_name, content).await {
+            let da_domains = match da.list_domains(&svc.da_username).await {
+                Ok(ds) => ds,
+                Err(e) => return actix_web::HttpResponse::BadGateway().json(serde_json::json!({"error": format!("DirectAdmin list_domains failed: {}", e)})),
+            };
+            if !da_domains.iter().any(|d| normalize_domain_key(d) == domain) {
+                return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "Domain not found"}));
+            }
+            let short_name = dns_short_name(name, &domain);
+            return match da.delete_dns_record(&domain, rtype, short_name, content).await {
                 Ok(_) => actix_web::HttpResponse::Ok().json(serde_json::json!({"status": "deleted"})),
                 Err(e) => actix_web::HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
             };
         }
     }
 
-    // Native — verify ownership and use PowerDNS
-    let owns_domain = services.iter().any(|s| s.customer_id == customer_id && s.domain == domain)
-        || state.domains.list().await.iter().any(|d| d.customer_id == customer_id && d.name == domain);
-    if !owns_domain {
+    // Native — verify exclusive ownership and use PowerDNS
+    let stored_domains = state.domains.list().await;
+    if !customer_exclusively_owns_native_domain(&customer_id, None, &domain, &services, &stored_domains) {
         return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "Domain not found"}));
     }
 
-    match crate::wolfhost::provisioning::dns::delete_record(domain, name, rtype) {
+    match crate::wolfhost::provisioning::dns::delete_record(&domain, name, rtype) {
         Ok(_) => actix_web::HttpResponse::Ok().json(serde_json::json!({"status": "deleted"})),
         Err(e) => actix_web::HttpResponse::InternalServerError().json(serde_json::json!({"error": e})),
     }

@@ -129,6 +129,11 @@ pub async fn resolve_backend_for_domain(
         None => return Err(HttpResponse::Unauthorized()
             .json(serde_json::json!({"error": "Not authenticated"}))),
     };
+    let norm = match crate::wolfhost::models::domain::normalize_and_validate_domain(domain) {
+        Ok(d) => d,
+        Err(e) => return Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": e}))),
+    };
     let services = state.services.list().await;
     let has_da = services.iter().any(|s| {
         s.customer_id == customer_id
@@ -137,27 +142,26 @@ pub async fn resolve_backend_for_domain(
     });
     if has_da {
         // Reuse the existing DA path including its live domain check.
-        let (client, username, _inst) = resolve_for_domain(req, state, domain).await?;
+        let (client, username, _inst) = resolve_for_domain(req, state, &norm).await?;
         return Ok(ToolBackend::Da { client, username });
     }
-    let addon_service_id = state
-        .domains
-        .list()
-        .await
-        .iter()
-        .find(|d| d.customer_id == customer_id && d.name.eq_ignore_ascii_case(domain))
-        .map(|d| d.service_id.clone());
-    let svc = services.into_iter().find(|s| {
+    let domains = state.domains.list().await;
+    let svc = services.iter().find(|s| {
         s.customer_id == customer_id
             && s.backend == ServiceBackend::Native
             && !s.container_name.is_empty()
-            && (s.domain.eq_ignore_ascii_case(domain)
-                || addon_service_id.as_deref() == Some(s.id.as_str()))
-    });
+            && crate::wolfhost::models::domain::customer_exclusively_owns_native_domain(
+                &customer_id,
+                Some(&s.id),
+                &norm,
+                &services,
+                &domains,
+            )
+    }).cloned();
     match svc {
         Some(s) => Ok(ToolBackend::Native { service: Box::new(s) }),
         None => Err(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": format!("Domain `{}` is not part of this account", domain)
+            "error": format!("Domain `{}` is not part of this account", norm)
         }))),
     }
 }
@@ -174,6 +178,11 @@ pub async fn resolve_for_domain(
     domain: &str,
 ) -> Result<(DaClient, String, DirectAdminInstance), HttpResponse> {
     let (inst, svc) = resolve_da(req, state).await?;
+    let norm = match crate::wolfhost::models::domain::normalize_and_validate_domain(domain) {
+        Ok(d) => d,
+        Err(e) => return Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": e}))),
+    };
     let client = client_for(&inst);
     // Pull the up-to-date list from DA — the local domains table can
     // lag and false-deny. If the DA call fails we treat it as a hard
@@ -183,9 +192,9 @@ pub async fn resolve_for_domain(
         Err(e) => return Err(HttpResponse::BadGateway()
             .json(serde_json::json!({"error": format!("DA list_domains failed: {}", e)}))),
     };
-    if !domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+    if !domains.iter().any(|d| crate::wolfhost::models::domain::normalize_domain_key(d) == norm) {
         return Err(HttpResponse::Forbidden()
-            .json(serde_json::json!({"error": format!("Domain `{}` is not part of this account", domain)})));
+            .json(serde_json::json!({"error": format!("Domain `{}` is not part of this account", norm)})));
     }
     Ok((client, svc.da_username, inst))
 }

@@ -43,6 +43,7 @@ pub struct AppState {
     pub da_instances: DataStore<models::directadmin::DirectAdminInstance>,
     pub migrations: DataStore<models::migration::Migration>,
     pub portal_sessions: portal::auth::PortalSessionManager,
+    pub domain_claim_lock: tokio::sync::Mutex<()>,
 }
 
 // ID extractor functions for each model
@@ -92,6 +93,7 @@ pub async fn build_state(cfg: WolfHostConfig) -> Arc<AppState> {
                             da_instances: DataStore::mysql(p.clone(), "da_instances", "da_instances", da_id).await,
                             migrations: DataStore::mysql(p.clone(), "migrations", "migrations", migration_id).await,
                             portal_sessions: portal::auth::PortalSessionManager::new(),
+                            domain_claim_lock: tokio::sync::Mutex::new(()),
                             provision_logger: provisioning::log_stream::ProvisionLogger::new(),
                             db_pool: Some(pool),
                             store: json_store,
@@ -120,6 +122,7 @@ pub async fn build_state(cfg: WolfHostConfig) -> Arc<AppState> {
         da_instances: DataStore::json(json_store.clone(), "da_instances", da_id),
         migrations: DataStore::json(json_store.clone(), "migrations", migration_id),
         portal_sessions: portal::auth::PortalSessionManager::new(),
+        domain_claim_lock: tokio::sync::Mutex::new(()),
         provision_logger: provisioning::log_stream::ProvisionLogger::new(),
         db_pool: None,
         store: json_store,

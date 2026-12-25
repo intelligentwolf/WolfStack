@@ -190,6 +190,25 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
     };
 
     let r = body.into_inner();
+    let trimmed_addr = r.address.trim();
+    let mut parts = trimmed_addr.splitn(2, '@');
+    let email_user = parts.next().unwrap_or("");
+    let raw_domain = match parts.next() {
+        Some(d) => d,
+        None => return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid email address format"})),
+    };
+    if email_user.is_empty()
+        || email_user.len() > 64
+        || !email_user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid email local part"}));
+    }
+    let email_domain = match crate::wolfhost::models::domain::normalize_and_validate_domain(raw_domain) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e})),
+    };
+    let canonical_address = format!("{}@{}", email_user, email_domain);
+
     let services = state.services.list().await;
     let service = match services.iter().find(|s| s.id == r.service_id && s.customer_id == customer_id) {
         Some(s) => s.clone(),
@@ -203,14 +222,17 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
             let da_pass = crate::wolfhost::provisioning::directadmin::deobfuscate_password(&da_inst.admin_password_enc);
             let da = crate::wolfhost::provisioning::directadmin::DaClient::new(&da_inst.url, &da_inst.admin_user, &da_pass);
 
-            // Extract user and domain from address (user@domain.com)
-            let parts: Vec<&str> = r.address.splitn(2, '@').collect();
-            if parts.len() != 2 {
-                return HttpResponse::BadRequest().json(serde_json::json!({"error": "Invalid email address format"}));
+            let da_domains = match da.list_domains(&service.da_username).await {
+                Ok(ds) => ds,
+                Err(e) => return HttpResponse::BadGateway().json(serde_json::json!({"error": format!("DirectAdmin list_domains failed: {}", e)})),
+            };
+            if !da_domains.iter().any(|d| crate::wolfhost::models::domain::normalize_domain_key(d) == email_domain) {
+                return HttpResponse::Forbidden().json(serde_json::json!({
+                    "error": format!("Domain `{}` is not part of this account", email_domain)
+                }));
             }
-            let (email_user, email_domain) = (parts[0], parts[1]);
 
-            if let Err(e) = da.create_email(email_domain, email_user, &r.password, r.quota_mb).await {
+            if let Err(e) = da.create_email(&email_domain, email_user, &r.password, r.quota_mb).await {
                 return HttpResponse::InternalServerError().json(serde_json::json!({"error": format!("DirectAdmin: {}", e)}));
             }
 
@@ -223,7 +245,7 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
                 id: uuid::Uuid::new_v4().to_string(),
                 service_id: r.service_id,
                 customer_id,
-                address: r.address,
+                address: canonical_address,
                 password_hash: pw_hash,
                 quota_mb: r.quota_mb,
                 forwarding: r.forwarding,
@@ -239,9 +261,22 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
         }
     }
 
+    let stored_domains = state.domains.list().await;
+    if !crate::wolfhost::models::domain::customer_exclusively_owns_native_domain(
+        &customer_id,
+        Some(&service.id),
+        &email_domain,
+        &services,
+        &stored_domains,
+    ) {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": format!("Domain `{}` is not part of this service", email_domain)
+        }));
+    }
+
     // Create inside the container
     if !service.container_name.is_empty() {
-        let addr = r.address.clone();
+        let addr = canonical_address.clone();
         let pass = r.password.clone();
         let cn = service.container_name.clone();
         tokio::spawn(async move {
@@ -258,7 +293,7 @@ pub async fn create(req: HttpRequest, state: web::Data<Arc<AppState>>, body: web
         id: uuid::Uuid::new_v4().to_string(),
         service_id: r.service_id,
         customer_id,
-        address: r.address,
+        address: canonical_address,
         password_hash: pw_hash,
         quota_mb: r.quota_mb,
         forwarding: r.forwarding,
