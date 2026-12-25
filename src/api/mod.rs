@@ -771,19 +771,350 @@ pub fn read_only_forbidden(what: &str) -> HttpResponse {
         }))
 }
 
+/// Canonicalize a request path for read-only access control.
+///
+/// Percent-decodes `%XX` sequences, rejects invalid UTF-8 / control bytes /
+/// backslashes / dot segments, collapses repeated slashes, drops trailing
+/// slashes, and unwraps `/api/nodes/{id}/proxy/{rest..}` back to `/api/{rest..}`
+/// so proxied and encoded variants face the exact same policy as direct paths.
+pub(crate) fn normalize_api_path_for_acl(raw_path: &str) -> Option<Vec<String>> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.iter().any(|&b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return None;
+    }
+    let decoded_str = String::from_utf8(decoded).ok()?;
+    let mut segments: Vec<String> = decoded_str
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if segments.iter().any(|s| s == "." || s == "..") {
+        return None;
+    }
+    let mut hops = 0usize;
+    while segments.len() >= 4
+        && segments[0] == "api"
+        && segments[1] == "nodes"
+        && segments[3] == "proxy"
+    {
+        hops += 1;
+        if hops > 8 {
+            return None;
+        }
+        let mut unwrapped = Vec::with_capacity(segments.len() - 3);
+        unwrapped.push("api".to_string());
+        unwrapped.extend(segments.drain(4..));
+        segments = unwrapped;
+    }
+    Some(segments)
+}
+
+/// Safe-method (`GET` / `HEAD` / `OPTIONS`) API paths that expose plaintext
+/// secrets, credentials, private keys, join tokens, raw secret-bearing configs,
+/// config exports/backups, or admin-only WolfHost customer PII.
+fn safe_path_restricted_to_admins(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        ["api", "secrets", _, ..]
+            | ["api", "config", "export"]
+            | ["api", "config", "backups", _, ..]
+            | ["api", "backups", "pbs", "config", "full"]
+            | ["api", "components", _, "credentials"]
+            | ["api", "kubernetes", "kubeconfig"]
+            | ["api", "kubernetes", "join-token"]
+            | ["api", "kubernetes", "clusters", _, "resource-yaml"]
+            | ["api", "compose", "stacks", _, "env"]
+            | ["api", "compose", "stacks", _, "compose"]
+            | ["api", "appstore", "installed", _, "compose.yaml"]
+            | ["api", "networking", "wireguard", _, "clients", _, "config"]
+            | ["api", "networking", "wolfnet", "config"]
+            | ["api", "networking", "wolfnet", "invite"]
+            | ["api", "auth", "join-token"]
+            | ["api", "ceph", "cluster-bundle"]
+            | ["api", "vms", _, "vnc-password"]
+            | ["api", "storage", "providers", _, "config"]
+            | ["api", "storage", "remote-list"]
+            | ["api", "plugins", _, "data", "config"]
+            | ["api", "plugins", _, "data", "file", ..]
+            | ["api", "wolffunctions", "config"]
+            | ["api", "wolfram", "config"]
+            | ["api", "patreon", "connect"]
+            | ["api", "wolfhost", ..]
+    )
+}
+
+/// Does the forwarding node flag this proxied request as originating from a
+/// read-only (viewer) operator session? Callers must only trust this header on
+/// cluster-secret-authenticated requests.
+pub fn proxied_actor_is_read_only(req: &HttpRequest) -> bool {
+    req.headers()
+        .get(PROXIED_ACTOR_ROLE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("read-only")
+}
+
+fn read_only_refusal_reason(method: &actix_web::http::Method) -> &'static str {
+    if method.is_safe() {
+        "this resource contains credentials or sensitive configuration restricted to administrators"
+    } else {
+        "this action changes the system"
+    }
+}
+
+/// Mask the value portion of a `KEY=VALUE` environment entry while keeping the
+/// key visible for operators viewing container/workload metadata.
+fn mask_env_kv(entry: &str) -> String {
+    if let Some((k, v)) = entry.split_once('=') {
+        if v.is_empty() {
+            format!("{}=", k)
+        } else {
+            format!("{}=••••••••", k)
+        }
+    } else {
+        "••••••••".to_string()
+    }
+}
+
+fn redact_structured_toml_secrets(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let k_lower = k.to_ascii_lowercase();
+                let is_secret_key = k_lower.contains("password")
+                    || k_lower.contains("secret")
+                    || k_lower.contains("private_key")
+                    || k_lower.contains("access_key")
+                    || k_lower.contains("token")
+                    || k_lower.contains("api_key");
+                if is_secret_key {
+                    if let serde_json::Value::String(s) = v
+                        && !s.is_empty()
+                    {
+                        *s = "••••••••".to_string();
+                    }
+                } else {
+                    redact_structured_toml_secrets(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_structured_toml_secrets(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_docker_inspect_secrets(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_docker_inspect_secrets(item);
+            }
+        }
+        serde_json::Value::Object(_) => {
+            if let Some(serde_json::Value::Array(env)) = val.pointer_mut("/Config/Env") {
+                for entry in env.iter_mut() {
+                    if let serde_json::Value::String(s) = entry {
+                        *s = mask_env_kv(s);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_lxc_raw_config(raw: &str) -> String {
+    raw.split('\n')
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return line.to_string();
+            }
+            let eq_pos = line.find('=');
+            let colon_pos = line.find(':');
+            let sep_pos = match (eq_pos, colon_pos) {
+                (Some(e), Some(c)) => Some(e.min(c)),
+                (Some(e), None) => Some(e),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            let Some(pos) = sep_pos else {
+                return line.to_string();
+            };
+            let key = line[..pos].trim().to_ascii_lowercase();
+            if !matches!(
+                key.as_str(),
+                "lxc.environment" | "lxc.environment.runtime" | "lxc.environment.hooks" | "env"
+            ) {
+                return line.to_string();
+            }
+            let after_sep = &line[pos + 1..];
+            let ws_len = after_sep.len() - after_sep.trim_start().len();
+            let val_trimmed = after_sep[ws_len..].trim_end();
+            if val_trimmed.is_empty() {
+                return line.to_string();
+            }
+            format!(
+                "{}{}{}",
+                &line[..pos + 1],
+                &after_sep[..ws_len],
+                mask_env_kv(val_trimmed)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_k8s_workload_detail(val: &mut serde_json::Value) {
+    if let Some(serde_json::Value::Array(containers)) = val.get_mut("containers") {
+        for container in containers.iter_mut() {
+            if let Some(serde_json::Value::Array(envs)) = container.get_mut("env") {
+                for env in envs.iter_mut() {
+                    if let Some(serde_json::Value::String(v)) = env.get_mut("value")
+                        && !v.is_empty()
+                    {
+                        *v = "••••••••".to_string();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn redact_agent_secrets(agent: &mut crate::wolfagents::Agent) {
+    if let Some(ref mut d) = agent.discord
+        && d.bot_token.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        d.bot_token = Some("••••••••".to_string());
+    }
+    if let Some(ref mut t) = agent.telegram
+        && t.bot_token.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        t.bot_token = Some("••••••••".to_string());
+    }
+    if let Some(ref mut w) = agent.whatsapp
+        && w.twilio_auth.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        w.twilio_auth = Some("••••••••".to_string());
+    }
+}
+
+fn redact_workflow_secrets(wf: &mut crate::wolfflow::Workflow) {
+    if let Some(ref mut wh) = wf.webhook {
+        if !wh.token.is_empty() {
+            wh.token = "••••••••".to_string();
+        }
+        if wh.secret.as_deref().is_some_and(|s| !s.is_empty()) {
+            wh.secret = Some("••••••••".to_string());
+        }
+    }
+    for step in &mut wf.steps {
+        match &mut step.action {
+            crate::wolfflow::ActionType::HttpRequest { headers, auth, .. } => {
+                for h in headers.iter_mut() {
+                    if !h.value.is_empty() {
+                        h.value = "••••••••".to_string();
+                    }
+                }
+                if let Some(a) = auth.as_mut() {
+                    match a {
+                        crate::wolfflow::HttpAuth::Bearer { token } => {
+                            if !token.is_empty() {
+                                *token = "••••••••".to_string();
+                            }
+                        }
+                        crate::wolfflow::HttpAuth::Basic { password, .. } => {
+                            if !password.is_empty() {
+                                *password = "••••••••".to_string();
+                            }
+                        }
+                        crate::wolfflow::HttpAuth::ApiKey { key, .. } => {
+                            if !key.is_empty() {
+                                *key = "••••••••".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            crate::wolfflow::ActionType::NetBirdAction { api_token, .. } => {
+                if !api_token.is_empty() {
+                    *api_token = "••••••••".to_string();
+                }
+            }
+            crate::wolfflow::ActionType::TrueNasAction { api_key, .. } => {
+                if !api_key.is_empty() {
+                    *api_key = "••••••••".to_string();
+                }
+            }
+            crate::wolfflow::ActionType::UnifiAction { password, .. } => {
+                if !password.is_empty() {
+                    *password = "••••••••".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// May a read-only session make THIS request?
 ///
-/// Safe methods (GET / HEAD / OPTIONS) always. Otherwise only the
-/// self-service account operations a viewer needs to keep their own
-/// login working — every one of them already scopes itself to the
-/// calling user (`require_admin_or_self`, passkey ownership checks,
+/// Safe methods (GET / HEAD / OPTIONS) are allowed except on routes that
+/// expose plaintext secrets, credentials, private keys, join tokens, raw
+/// secret-bearing configs, config exports/backups, or WolfHost admin data.
+/// Unsafe methods are limited to the small self-service set a viewer needs to
+/// keep their own login working — every one of those handlers scopes itself to
+/// the calling user (`require_admin_or_self`, passkey ownership checks,
 /// per-user preference storage), so the path match here is the gate on
 /// WHICH actions, not on WHOSE account.
 pub fn read_only_session_may(method: &actix_web::http::Method, path: &str, username: &str) -> bool {
     use actix_web::http::Method;
+    let Some(segments) = normalize_api_path_for_acl(path) else {
+        return false;
+    };
+    let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
     if method.is_safe() {
-        return true;
+        return !safe_path_restricted_to_admins(&seg_refs);
     }
+    if path.to_ascii_lowercase().contains("%2f") {
+        return false;
+    }
+    let canonical_path = if seg_refs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", seg_refs.join("/"))
+    };
+    let path = canonical_path.as_str();
     // OIDC viewer sessions have no local password/2FA/passkey account — only
     // logout and per-user UI preferences are permitted mutations.
     if crate::auth::is_oidc_principal(username) {
@@ -812,27 +1143,160 @@ pub fn read_only_session_may(method: &actix_web::http::Method, path: &str, usern
     }
 }
 
-/// Is the request carrying a live read-only session cookie? Used where a
-/// handler's request is a safe method (GET WebSocket upgrades, GET proxy
-/// calls) yet the operation behind it is not read-only.
+/// Is the request carrying a live read-only session cookie — or a valid
+/// cluster-secret-authenticated proxy call forwarded for a read-only viewer?
+/// Used where a handler's request is a safe method (GET WebSocket upgrades,
+/// GET proxy calls, or dashboard GET views that must redact inline secrets).
 pub fn session_is_read_only(req: &HttpRequest, state: &web::Data<AppState>) -> bool {
+    session_is_read_only_with(req, &state.cluster_secret, &state.sessions)
+}
+
+fn session_is_read_only_with(
+    req: &HttpRequest,
+    cluster_secret: &str,
+    sessions: &SessionManager,
+) -> bool {
+    if let Some(val) = req.headers().get("X-WolfStack-Secret") {
+        let provided = val.to_str().unwrap_or("");
+        if crate::auth::validate_inter_node_secret_from(provided, cluster_secret, peer_ip(req)) {
+            return proxied_actor_is_read_only(req);
+        }
+        return false;
+    }
     get_session_token(req)
-        .and_then(|t| state.sessions.validate_info(&t))
+        .and_then(|t| sessions.validate_info(&t))
         .map(|s| s.read_only)
         .unwrap_or(false)
 }
 
+fn check_cluster_secret_auth(req: &HttpRequest, cluster_secret: &str) -> Result<String, HttpResponse> {
+    let provided = req
+        .headers()
+        .get("X-WolfStack-Secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if crate::auth::validate_inter_node_secret_from(provided, cluster_secret, peer_ip(req)) {
+        peer_signature_gate(req)?;
+        if proxied_actor_is_read_only(req) {
+            let actor = req
+                .headers()
+                .get("X-WolfStack-Actor")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("viewer");
+            if !read_only_session_may(req.method(), req.path(), actor) {
+                tracing::warn!(
+                    "auth: proxied read-only actor '{}' refused {} {} from {:?}",
+                    actor,
+                    req.method(),
+                    req.path(),
+                    peer_ip(req)
+                );
+                return Err(read_only_forbidden(read_only_refusal_reason(req.method())));
+            }
+        }
+        return Ok("cluster-node".to_string());
+    }
+    // Invalid secret — do NOT fall through to session auth
+    Err(HttpResponse::Forbidden().json(serde_json::json!({
+        "error": "Invalid cluster secret"
+    })))
+}
+
 #[cfg(test)]
 mod read_only_gate_tests {
-    use super::{read_only_forbidden, read_only_session_may, READ_ONLY_HEADER};
+    use super::{
+        check_cluster_secret_auth, proxied_actor_is_read_only, read_only_forbidden,
+        read_only_session_may, redact_agent_secrets, redact_docker_inspect_secrets,
+        redact_k8s_workload_detail, redact_lxc_raw_config, redact_structured_toml_secrets,
+        redact_workflow_secrets, session_is_read_only_with, SessionManager,
+        PROXIED_ACTOR_ROLE_HEADER, READ_ONLY_HEADER,
+    };
     use actix_web::http::Method;
+    use actix_web::test::TestRequest;
 
     #[test]
-    fn safe_methods_are_always_allowed() {
-        assert!(read_only_session_may(&Method::GET, "/api/containers", "bob"));
-        assert!(read_only_session_may(&Method::GET, "/api/system-check", "bob"));
-        assert!(read_only_session_may(&Method::HEAD, "/api/status", "bob"));
+    fn safe_dashboard_and_masked_views_are_allowed() {
+        for path in [
+            "/api/containers",
+            "/api/system-check",
+            "/api/status",
+            "/api/nodes",
+            "/api/secrets",
+            "/api/ai/config",
+            "/api/backups/pbs/config",
+            "/api/config/backups",
+            "/api/networking/wolfnet",
+        ] {
+            assert!(read_only_session_may(&Method::GET, path, "bob"), "GET {}", path);
+            assert!(read_only_session_may(&Method::HEAD, path, "bob"), "HEAD {}", path);
+        }
         assert!(read_only_session_may(&Method::OPTIONS, "/api/status", "bob"));
+    }
+
+    #[test]
+    fn secret_bearing_get_and_head_paths_are_refused() {
+        for path in [
+            "/api/secrets/DB_PASSWORD",
+            "/api/config/export",
+            "/api/config/backups/snap.json",
+            "/api/backups/pbs/config/full",
+            "/api/components/mariadb/credentials",
+            "/api/kubernetes/kubeconfig",
+            "/api/kubernetes/join-token",
+            "/api/kubernetes/clusters/c1/resource-yaml",
+            "/api/compose/stacks/app/env",
+            "/api/compose/stacks/app/compose",
+            "/api/appstore/installed/1/compose.yaml",
+            "/api/networking/wireguard/wg0/clients/1/config",
+            "/api/networking/wolfnet/config",
+            "/api/networking/wolfnet/invite",
+            "/api/auth/join-token",
+            "/api/ceph/cluster-bundle",
+            "/api/vms/vm1/vnc-password",
+            "/api/storage/providers/r1/config",
+            "/api/storage/remote-list",
+            "/api/plugins/p1/data/config",
+            "/api/plugins/p1/data/file/f.json",
+            "/api/wolffunctions/config",
+            "/api/wolfram/config",
+            "/api/patreon/connect",
+            "/api/wolfhost/customers",
+        ] {
+            assert!(!read_only_session_may(&Method::GET, path, "bob"), "GET {}", path);
+            assert!(!read_only_session_may(&Method::HEAD, path, "bob"), "HEAD {}", path);
+        }
+    }
+
+    #[test]
+    fn encoded_proxied_and_malformed_paths_cannot_bypass_acl() {
+        for path in [
+            // Single & multi-hop node_proxy unwrapping.
+            "/api/nodes/node-2/proxy/secrets/DB_PASSWORD",
+            "/api/nodes/n1/proxy/nodes/n2/proxy/config/export",
+            // Percent-encoding of segment text and slashes.
+            "/api/%73ecrets/DB_PASSWORD",
+            "/api/config/%65xport",
+            "/api/nodes/node-2/proxy/secrets%2FDB_PASSWORD",
+            "/api/nodes/node-2/proxy/config%2fexport",
+            // Repeated slashes and trailing slashes.
+            "/api//secrets///DB_PASSWORD/",
+            "/api/config/export/",
+            // Dot segments, NUL, invalid percent escapes, backslashes.
+            "/api/secrets/../secrets/DB_PASSWORD",
+            "/api/secrets/a%00b",
+            "/api/secrets/%ZZ",
+            "/api/config\\export",
+        ] {
+            assert!(!read_only_session_may(&Method::GET, path, "bob"), "GET {}", path);
+            assert!(!read_only_session_may(&Method::HEAD, path, "bob"), "HEAD {}", path);
+        }
+        // Excessive proxy nesting fails closed.
+        let deep = format!("{}/secrets/K", "/api".to_string() + &"/nodes/n/proxy".repeat(9));
+        assert!(!read_only_session_may(&Method::GET, &deep, "bob"));
+        // Encoded slash on self-service mutation fails closed.
+        assert!(!read_only_session_may(&Method::POST, "/api/auth/users/bob%2fpassword", "bob"));
     }
 
     #[test]
@@ -902,6 +1366,274 @@ mod read_only_gate_tests {
         assert_eq!(filename.len(), "oidc.".len() + 32 + ".json".len());
         assert!(super::user_prefs_path("cluster-node").is_none());
         assert!(super::user_prefs_path("apikey:ci").is_none());
+    }
+
+    #[test]
+    fn redaction_helpers_mask_inline_secrets() {
+        // Docker inspect (object & array forms)
+        let mut inspect = serde_json::json!([
+            { "Config": { "Env": ["DB_PASSWORD=supersecret", "EMPTY=", "BARE"] } }
+        ]);
+        redact_docker_inspect_secrets(&mut inspect);
+        assert_eq!(inspect[0]["Config"]["Env"][0], "DB_PASSWORD=••••••••");
+        assert_eq!(inspect[0]["Config"]["Env"][1], "EMPTY=");
+        assert_eq!(inspect[0]["Config"]["Env"][2], "••••••••");
+
+        // Structured TOML JSON
+        let mut toml_json = serde_json::json!({
+            "database": { "user": "wolfscale", "password": "pw", "empty_token": "" },
+            "s3": { "access_key": "AKIA", "secret_key": "SK", "region": "us-east-1" },
+            "nested": [{ "api_key": "k1", "private_key": "pk", "name": "ok" }]
+        });
+        redact_structured_toml_secrets(&mut toml_json);
+        assert_eq!(toml_json["database"]["user"], "wolfscale");
+        assert_eq!(toml_json["database"]["password"], "••••••••");
+        assert_eq!(toml_json["database"]["empty_token"], "");
+        assert_eq!(toml_json["s3"]["access_key"], "••••••••");
+        assert_eq!(toml_json["s3"]["secret_key"], "••••••••");
+        assert_eq!(toml_json["s3"]["region"], "us-east-1");
+        assert_eq!(toml_json["nested"][0]["api_key"], "••••••••");
+        assert_eq!(toml_json["nested"][0]["private_key"], "••••••••");
+        assert_eq!(toml_json["nested"][0]["name"], "ok");
+
+        // LXC raw config
+        let lxc_raw = "# comment\nlxc.uts.name = web\nlxc.environment = SECRET=val1\nlxc.environment.runtime = API_KEY=val2\nenv: TOKEN=val3\nlxc.environment = \n";
+        let lxc_redacted = redact_lxc_raw_config(lxc_raw);
+        assert!(lxc_redacted.contains("lxc.uts.name = web\n"));
+        assert!(lxc_redacted.contains("lxc.environment = SECRET=••••••••\n"));
+        assert!(lxc_redacted.contains("lxc.environment.runtime = API_KEY=••••••••\n"));
+        assert!(lxc_redacted.contains("env: TOKEN=••••••••\n"));
+        assert!(lxc_redacted.contains("lxc.environment = \n"));
+        assert!(!lxc_redacted.contains("val1"));
+        assert!(!lxc_redacted.contains("val2"));
+        assert!(!lxc_redacted.contains("val3"));
+
+        // Kubernetes pod/deployment detail
+        let mut k8s = serde_json::json!({
+            "containers": [{
+                "name": "app",
+                "env": [
+                    { "name": "DB_PASS", "value": "s3cr3t" },
+                    { "name": "EMPTY", "value": "" }
+                ]
+            }]
+        });
+        redact_k8s_workload_detail(&mut k8s);
+        assert_eq!(k8s["containers"][0]["env"][0]["value"], "••••••••");
+        assert_eq!(k8s["containers"][0]["env"][1]["value"], "");
+
+        // WolfAgent tokens
+        let mut agent = crate::wolfagents::Agent {
+            id: "a1".into(),
+            name: "Bot".into(),
+            avatar: None,
+            system_prompt: String::new(),
+            model: String::new(),
+            provider: String::new(),
+            allowed_tools: vec![],
+            access_level: crate::wolfagents::AccessLevel::ReadOnly,
+            target_scope: Default::default(),
+            include_cluster_context: false,
+            memory_max_lines: 40,
+            discord: Some(crate::wolfagents::DiscordBinding {
+                channel_id: "1".into(),
+                channel_label: String::new(),
+                bot_token: Some("disc-tok".into()),
+            }),
+            telegram: Some(crate::wolfagents::TelegramBinding {
+                chat_id: "2".into(),
+                chat_label: String::new(),
+                bot_token: Some("tg-tok".into()),
+            }),
+            whatsapp: Some(crate::wolfagents::WhatsAppBinding {
+                number: "+100".into(),
+                label: String::new(),
+                twilio_sid: Some("AC123".into()),
+                twilio_auth: Some("tw-auth".into()),
+            }),
+            created_at: 0,
+            last_active_at: None,
+            sql_read: false,
+            sql_update: false,
+            sql_delete: false,
+        };
+        redact_agent_secrets(&mut agent);
+        assert_eq!(agent.discord.as_ref().unwrap().bot_token.as_deref(), Some("••••••••"));
+        assert_eq!(agent.telegram.as_ref().unwrap().bot_token.as_deref(), Some("••••••••"));
+        assert_eq!(agent.whatsapp.as_ref().unwrap().twilio_auth.as_deref(), Some("••••••••"));
+        assert_eq!(agent.whatsapp.as_ref().unwrap().twilio_sid.as_deref(), Some("AC123"));
+
+        // WolfFlow secrets
+        let mut wf = crate::wolfflow::Workflow {
+            id: "wf1".into(),
+            name: "n".into(),
+            description: String::new(),
+            cluster: String::new(),
+            steps: vec![
+                crate::wolfflow::WorkflowStep {
+                    name: "http".into(),
+                    action: crate::wolfflow::ActionType::HttpRequest {
+                        method: "POST".into(),
+                        url: "https://example.com".into(),
+                        headers: vec![crate::wolfflow::HttpHeader {
+                            name: "Authorization".into(),
+                            value: "Bearer xyz".into(),
+                        }],
+                        body: None,
+                        auth: Some(crate::wolfflow::HttpAuth::Bearer { token: "btok".into() }),
+                        timeout_secs: 10,
+                        fail_on_error: true,
+                        verify_tls: true,
+                    },
+                    on_failure: Default::default(),
+                    target_override: None,
+                    on_true_step: None,
+                    on_false_step: None,
+                    retry_count: 0,
+                    retry_delay_secs: 0,
+                },
+                crate::wolfflow::WorkflowStep {
+                    name: "nb".into(),
+                    action: crate::wolfflow::ActionType::NetBirdAction {
+                        api_url: "u".into(),
+                        api_token: "nb-tok".into(),
+                        endpoint: "/".into(),
+                        method: "GET".into(),
+                        body: None,
+                    },
+                    on_failure: Default::default(),
+                    target_override: None,
+                    on_true_step: None,
+                    on_false_step: None,
+                    retry_count: 0,
+                    retry_delay_secs: 0,
+                },
+                crate::wolfflow::WorkflowStep {
+                    name: "tn".into(),
+                    action: crate::wolfflow::ActionType::TrueNasAction {
+                        api_url: "u".into(),
+                        api_key: "tn-key".into(),
+                        endpoint: "/".into(),
+                        method: "GET".into(),
+                        body: None,
+                    },
+                    on_failure: Default::default(),
+                    target_override: None,
+                    on_true_step: None,
+                    on_false_step: None,
+                    retry_count: 0,
+                    retry_delay_secs: 0,
+                },
+                crate::wolfflow::WorkflowStep {
+                    name: "uni".into(),
+                    action: crate::wolfflow::ActionType::UnifiAction {
+                        api_url: "u".into(),
+                        username: "admin".into(),
+                        password: "uni-pw".into(),
+                        endpoint: "/".into(),
+                        method: "GET".into(),
+                        body: None,
+                    },
+                    on_failure: Default::default(),
+                    target_override: None,
+                    on_true_step: None,
+                    on_false_step: None,
+                    retry_count: 0,
+                    retry_delay_secs: 0,
+                },
+            ],
+            target: crate::wolfflow::Target::Local,
+            schedule: None,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_run: None,
+            email_results: None,
+            webhook: Some(crate::wolfflow::WebhookConfig {
+                token: "wh-tok".into(),
+                secret: Some("wh-sec".into()),
+                enabled: true,
+            }),
+            max_runtime_secs: 0,
+        };
+        redact_workflow_secrets(&mut wf);
+        assert_eq!(wf.webhook.as_ref().unwrap().token, "••••••••");
+        assert_eq!(wf.webhook.as_ref().unwrap().secret.as_deref(), Some("••••••••"));
+        let dumped = serde_json::to_string(&wf).unwrap();
+        for leaked in ["Bearer xyz", "btok", "nb-tok", "tn-key", "uni-pw", "wh-tok", "wh-sec"] {
+            assert!(!dumped.contains(leaked), "leaked {} in {}", leaked, dumped);
+        }
+    }
+
+    #[actix_web::test]
+    async fn proxied_read_only_header_enforced_by_require_auth() {
+        let req_ro = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "read-only"))
+            .to_http_request();
+        assert!(proxied_actor_is_read_only(&req_ro));
+
+        let req_admin = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "admin"))
+            .to_http_request();
+        assert!(!proxied_actor_is_read_only(&req_admin));
+
+        let req_none = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .to_http_request();
+        assert!(!proxied_actor_is_read_only(&req_none));
+
+        // Exercise the destination-node cluster-secret gate and
+        // session_is_read_only helper directly with a custom non-default secret.
+        let secret = "unit-test-secret-0123456789abcdef0123456789abcdef";
+        let sessions = SessionManager::new();
+
+        let proxied_ro_secret = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .insert_header(("X-WolfStack-Secret", secret))
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "read-only"))
+            .insert_header(("X-WolfStack-Actor", "bob"))
+            .to_http_request();
+        assert!(session_is_read_only_with(&proxied_ro_secret, secret, &sessions));
+        let err = check_cluster_secret_auth(&proxied_ro_secret, secret).unwrap_err();
+        assert_eq!(err.status().as_u16(), 403);
+        assert_eq!(
+            err.headers().get(READ_ONLY_HEADER).and_then(|v| v.to_str().ok()),
+            Some("read-only"),
+        );
+
+        let proxied_ro_allowed = TestRequest::get()
+            .uri("/api/secrets")
+            .insert_header(("X-WolfStack-Secret", secret))
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "read-only"))
+            .insert_header(("X-WolfStack-Actor", "bob"))
+            .to_http_request();
+        assert!(session_is_read_only_with(&proxied_ro_allowed, secret, &sessions));
+        assert_eq!(check_cluster_secret_auth(&proxied_ro_allowed, secret).unwrap(), "cluster-node");
+
+        let proxied_admin = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .insert_header(("X-WolfStack-Secret", secret))
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "admin"))
+            .to_http_request();
+        assert!(!session_is_read_only_with(&proxied_admin, secret, &sessions));
+        assert_eq!(check_cluster_secret_auth(&proxied_admin, secret).unwrap(), "cluster-node");
+
+        let peer_no_role = TestRequest::get()
+            .uri("/api/secrets/DB_PASSWORD")
+            .insert_header(("X-WolfStack-Secret", secret))
+            .to_http_request();
+        assert!(!session_is_read_only_with(&peer_no_role, secret, &sessions));
+        assert_eq!(check_cluster_secret_auth(&peer_no_role, secret).unwrap(), "cluster-node");
+
+        let bad_secret = TestRequest::get()
+            .uri("/api/secrets")
+            .insert_header(("X-WolfStack-Secret", "wrong-secret"))
+            .insert_header((PROXIED_ACTOR_ROLE_HEADER, "read-only"))
+            .to_http_request();
+        assert!(!session_is_read_only_with(&bad_secret, secret, &sessions));
+        assert_eq!(check_cluster_secret_auth(&bad_secret, secret).unwrap_err().status().as_u16(), 403);
     }
 
     #[actix_web::test]
@@ -1014,17 +1746,8 @@ pub fn require_auth(req: &HttpRequest, state: &web::Data<AppState>) -> Result<St
     // behaviour identical and prevents drift like the pre-fix gap where
     // `require_cluster_auth` and 5 inline checks accepted the default
     // unconditionally even when Stage 5 was tightened.
-    if let Some(val) = req.headers().get("X-WolfStack-Secret") {
-        let provided = val.to_str().unwrap_or("");
-        if crate::auth::validate_inter_node_secret_from(
-            provided, &state.cluster_secret, peer_ip(req))
-        {
-            return peer_signature_gate(req).map(|_| "cluster-node".to_string());
-        }
-        // Invalid secret — do NOT fall through to session auth
-        return Err(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Invalid cluster secret"
-        })));
+    if req.headers().contains_key("X-WolfStack-Secret") {
+        return check_cluster_secret_auth(req, &state.cluster_secret);
     }
     // Accept API key authentication (X-API-Key header or Authorization: Bearer wsk_...)
     // Check platform calibration state for token-based auth
@@ -1084,7 +1807,7 @@ pub fn require_auth(req: &HttpRequest, state: &web::Data<AppState>) -> Result<St
                     {
                         tracing::warn!("auth: read-only session '{}' refused {} {} from {:?}",
                             session.username, req.method(), req.path(), peer_ip(req));
-                        return Err(read_only_forbidden("this action changes the system"));
+                        return Err(read_only_forbidden(read_only_refusal_reason(req.method())));
                     }
                     Ok(session.username)
                 }
@@ -7450,10 +8173,15 @@ pub async fn get_component_detail(req: HttpRequest, state: web::Data<AppState>, 
     // Get service status
     let (installed, running, enabled) = installer::check_service(component.service_name());
 
-    // Get config file contents
+    // Get config file contents (omitted for read-only viewer sessions — e.g.
+    // wolfnet's config.toml holds its private key).
     let config_path = component.config_path();
-    let config_content = config_path.as_deref()
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let config_content = if session_is_read_only(&req, &state) {
+        None
+    } else {
+        config_path.as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+    };
 
     // Get recent journal logs
     let logs = get_service_logs(component.service_name(), 50);
@@ -9178,6 +9906,7 @@ pub async fn node_proxy(
     for url in &urls {
         let mut builder = match method {
             actix_web::http::Method::GET => client.get(url),
+            actix_web::http::Method::HEAD => client.head(url),
             actix_web::http::Method::POST => client.post(url),
             actix_web::http::Method::PUT => client.put(url),
             actix_web::http::Method::DELETE => client.delete(url),
@@ -13375,7 +14104,12 @@ pub async fn lxc_config(req: HttpRequest, state: web::Data<AppState>, path: web:
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let name = path.into_inner();
     match containers::lxc_config(&name) {
-        Some(content) => HttpResponse::Ok().json(serde_json::json!({ "config": content })),
+        Some(mut content) => {
+            if session_is_read_only(&req, &state) {
+                content = redact_lxc_raw_config(&content);
+            }
+            HttpResponse::Ok().json(serde_json::json!({ "config": content }))
+        }
         None => HttpResponse::NotFound().json(serde_json::json!({ "error": "Config not found" })),
     }
 }
@@ -17483,7 +18217,12 @@ pub async fn docker_inspect(
     let id = path.into_inner();
     
     match containers::docker_inspect(&id) {
-        Ok(json) => HttpResponse::Ok().json(json),
+        Ok(mut json) => {
+            if session_is_read_only(&req, &state) {
+                redact_docker_inspect_secrets(&mut json);
+            }
+            HttpResponse::Ok().json(json)
+        }
         Err(e) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e })),
     }
 }
@@ -17750,7 +18489,12 @@ pub async fn lxc_parsed_config(
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let name = path.into_inner();
     match containers::lxc_parse_config(&name) {
-        Some(cfg) => HttpResponse::Ok().json(cfg),
+        Some(mut cfg) => {
+            if session_is_read_only(&req, &state) {
+                cfg.raw_config = redact_lxc_raw_config(&cfg.raw_config);
+            }
+            HttpResponse::Ok().json(cfg)
+        }
         None => HttpResponse::NotFound().json(serde_json::json!({ "error": "Config not found" })),
     }
 }
@@ -31091,7 +31835,13 @@ pub async fn system_upgrade_log(
 pub async fn wolfflow_list(req: HttpRequest, state: web::Data<AppState>, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let cluster = query.get("cluster").map(|s| s.as_str());
-    HttpResponse::Ok().json(state.wolfflow.list_workflows(cluster))
+    let mut workflows = state.wolfflow.list_workflows(cluster);
+    if session_is_read_only(&req, &state) {
+        for wf in &mut workflows {
+            redact_workflow_secrets(wf);
+        }
+    }
+    HttpResponse::Ok().json(workflows)
 }
 
 /// POST /api/wolfflow/workflows — create workflow
@@ -31113,7 +31863,12 @@ pub async fn wolfflow_create(req: HttpRequest, state: web::Data<AppState>, body:
 pub async fn wolfflow_get(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     match state.wolfflow.get_workflow(&path.into_inner()) {
-        Some(wf) => HttpResponse::Ok().json(wf),
+        Some(mut wf) => {
+            if session_is_read_only(&req, &state) {
+                redact_workflow_secrets(&mut wf);
+            }
+            HttpResponse::Ok().json(wf)
+        }
         None => HttpResponse::NotFound().json(serde_json::json!({ "error": "Workflow not found" })),
     }
 }
@@ -33806,7 +34561,12 @@ pub async fn k8s_pod_detail(req: HttpRequest, state: web::Data<AppState>, path: 
     };
     let ns = query.get("namespace").map(|s| s.as_str()).unwrap_or("default");
     match crate::kubernetes::get_pod_detail(&cluster.kubeconfig_path, &name, ns) {
-        Ok(detail) => HttpResponse::Ok().json(detail),
+        Ok(mut detail) => {
+            if session_is_read_only(&req, &state) {
+                redact_k8s_workload_detail(&mut detail);
+            }
+            HttpResponse::Ok().json(detail)
+        }
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
     }
 }
@@ -34135,7 +34895,12 @@ pub async fn k8s_deployment_detail(req: HttpRequest, state: web::Data<AppState>,
     };
     let ns = query.get("namespace").map(|s| s.as_str()).unwrap_or("default");
     match crate::kubernetes::get_deployment_detail(&cluster.kubeconfig_path, &name, ns) {
-        Ok(detail) => HttpResponse::Ok().json(detail),
+        Ok(mut detail) => {
+            if session_is_read_only(&req, &state) {
+                redact_k8s_workload_detail(&mut detail);
+            }
+            HttpResponse::Ok().json(detail)
+        }
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
     }
 }
@@ -39871,7 +40636,13 @@ pub async fn whatsapp_webhook(
 /// GET /api/agents — list every registered agent.
 pub async fn agents_list(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
-    HttpResponse::Ok().json(crate::wolfagents::load_all())
+    let mut agents = crate::wolfagents::load_all();
+    if session_is_read_only(&req, &state) {
+        for agent in &mut agents {
+            redact_agent_secrets(agent);
+        }
+    }
+    HttpResponse::Ok().json(agents)
 }
 
 /// GET /api/agents/{id} — one agent by id.
@@ -39879,7 +40650,12 @@ pub async fn agents_get(req: HttpRequest, state: web::Data<AppState>, path: web:
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let id = path.into_inner();
     match crate::wolfagents::load(&id) {
-        Some(a) => HttpResponse::Ok().json(a),
+        Some(mut a) => {
+            if session_is_read_only(&req, &state) {
+                redact_agent_secrets(&mut a);
+            }
+            HttpResponse::Ok().json(a)
+        }
         None => HttpResponse::NotFound().json(serde_json::json!({"error": "agent not found"})),
     }
 }
@@ -40338,7 +41114,14 @@ pub async fn wolfrun_list(req: HttpRequest, state: web::Data<AppState>) -> HttpR
     let cluster = req.query_string().split('&')
         .find_map(|p| p.strip_prefix("cluster="))
         .map(|s| s.replace("%20", " "));
-    let services = state.wolfrun.list(cluster.as_deref());
+    let mut services = state.wolfrun.list(cluster.as_deref());
+    if session_is_read_only(&req, &state) {
+        for svc in &mut services {
+            for entry in &mut svc.env {
+                *entry = mask_env_kv(entry);
+            }
+        }
+    }
     HttpResponse::Ok().json(services)
 }
 
@@ -40346,7 +41129,14 @@ pub async fn wolfrun_list(req: HttpRequest, state: web::Data<AppState>) -> HttpR
 pub async fn wolfrun_get(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     match state.wolfrun.get(&path.into_inner()) {
-        Some(svc) => HttpResponse::Ok().json(svc),
+        Some(mut svc) => {
+            if session_is_read_only(&req, &state) {
+                for entry in &mut svc.env {
+                    *entry = mask_env_kv(entry);
+                }
+            }
+            HttpResponse::Ok().json(svc)
+        }
         None => HttpResponse::NotFound().json(serde_json::json!({ "error": "Service not found" })),
     }
 }
@@ -41288,10 +42078,17 @@ fn wolffunctions_broadcast_soon(state: &web::Data<AppState>) {
 pub async fn wolffunctions_list(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
     let cluster_name = local_cluster_name(&state.cluster);
-    let functions: Vec<crate::wolffunctions::WolfFunction> =
+    let mut functions: Vec<crate::wolffunctions::WolfFunction> =
         state.wolffunctions.config.read().unwrap().functions.iter()
             .filter(|f| f.cluster == cluster_name)
             .cloned().collect();
+    if session_is_read_only(&req, &state) {
+        for f in &mut functions {
+            for entry in &mut f.env {
+                *entry = mask_env_kv(entry);
+            }
+        }
+    }
     HttpResponse::Ok().json(serde_json::json!({ "cluster": cluster_name, "functions": functions }))
 }
 
@@ -42384,10 +43181,16 @@ pub async fn apache_bootstrap(req: HttpRequest, state: web::Data<AppState>, quer
 /// GET /api/configurator/toml/{component}/structured — parsed config as JSON
 pub async fn toml_get_structured(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>, query: web::Query<ConfiguratorTarget>) -> HttpResponse {
     if let Err(resp) = require_auth(&req, &state) { return resp; }
+    let is_ro = session_is_read_only(&req, &state);
     let target = match parse_exec_target(&query) { Ok(t) => t, Err(r) => return r };
     let component = path.into_inner();
     match web::block(move || crate::configurator::toml_editor::parse_config(&target, &component)).await {
-        Ok(Ok(data)) => HttpResponse::Ok().json(data),
+        Ok(Ok(mut data)) => {
+            if is_ro {
+                redact_structured_toml_secrets(&mut data);
+            }
+            HttpResponse::Ok().json(data)
+        }
         Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": format!("{}", e) })),
     }
